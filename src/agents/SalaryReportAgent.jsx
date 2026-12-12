@@ -35,14 +35,16 @@ const paidAtFor = (date) => { const [y, mo, d] = date.split("-").map(Number); re
 // Completion bonus: for each project this employee completed in this salary month, they earn the completion
 // bonus set by the CEO for that year (Employee Performance → Bonus settings). Paid once, in the month completed.
 const dayOf = (s) => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(s || "")); return m ? m[1] : null; };
-const completedDay = (t) => dayOf(t.goods_delivered_date || t.goods_delivered || t.completed_at || t.submitted_at || t.updated_at || t.due_date);
+// Keyed to the Delivery Date month (same filter Employee Performance uses), so a completed project's bonus
+// lands in the same month in both agents.
+const deliveryDay = (t) => dayOf(t.delivery_date || t.due_date);
 function completionBonus(userId, month, tasks, bonusCfg) {
   const list = [];
   for (const t of tasks || []) {
     if (String(t.assign_to) !== String(userId)) continue;
     if (String(t.status || "").toLowerCase().trim() !== "completed") continue;
-    const cd = completedDay(t);
-    if (cd && cd.slice(0, 7) === month) list.push({ id: t.id, title: t.title, completed: cd, amount: bonusFor(bonusCfg, cd.slice(0, 4)).completion });
+    const dd = deliveryDay(t);
+    if (dd && dd.slice(0, 7) === month) list.push({ id: t.id, title: t.title, completed: dd, amount: bonusFor(bonusCfg, dd.slice(0, 4)).completion });
   }
   return { count: list.length, amount: list.reduce((s, x) => s + x.amount, 0), list };
 }

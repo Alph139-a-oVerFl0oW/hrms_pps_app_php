@@ -18,8 +18,6 @@ const pad = (n) => String(n).padStart(2, "0");
 const dayOf = (s) => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(s || "")); return m ? m[1] : null; };
 const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
 const lastDay = (y, m) => new Date(y, m, 0).getDate();   // m is 1–12
-// When a project counts as "completed" (best available date).
-const completedDay = (t) => dayOf(t.goods_delivered_date || t.goods_delivered || t.completed_at || t.submitted_at || t.updated_at || t.due_date);
 
 // Days a completed project was delivered late (0 if on time / early / unknown) — drives the score penalty.
 export const daysLateOf = (t) => {
@@ -70,47 +68,41 @@ export function resolvePeriod(type, ref, now) {
   return { type, start, end: cappedEnd, nominalEnd: end, label, months, year: +start.slice(0, 4), key: `${type}:${start}` };
 }
 
-// All-time project completion + late penalty for one employee.
-export function projectStats(u, tasks, penaltyRate) {
+const deliveryDay = (t) => dayOf(t.delivery_date || t.due_date);
+
+// Project completion for one employee, FILTERED to the selected period by Delivery Date.
+// Same completed ÷ awarded ratio as before, but only projects whose Delivery Date falls in [start, end].
+export function projectStatsInPeriod(u, tasks, start, end, completionRate, penaltyRate) {
+  const cRate = typeof completionRate === "function" ? completionRate : () => DEFAULT_BONUS.completion;
   const penRate = typeof penaltyRate === "function" ? penaltyRate : () => DEFAULT_BONUS.latePenalty;
-  let assigned = 0, completed = 0, late = 0, lateDays = 0, penalty = 0;
-  const openList = [], lateList = [];
+  let assigned = 0, completed = 0, completionBonus = 0, late = 0, lateDays = 0, penalty = 0;
+  const openList = [], lateList = [], completionList = [];
   for (const t of tasks || []) {
     if (String(t.assign_to) !== String(u.id)) continue;
     const st = String(t.status || "").toLowerCase().trim();
     if (st !== "awarded" && st !== "completed") continue;   // only the awarded list
+    const dd = deliveryDay(t);
+    if (!dd || dd < start || dd > end) continue;            // only projects whose Delivery Date is in this period
     assigned++;
     if (st === "completed") {
       completed++;
+      const amt = cRate(dd.slice(0, 4));
+      completionBonus += amt;
+      const delivered = dayOf(t.goods_delivered_date || t.goods_delivered);
+      completionList.push({ id: t.id, title: t.title, due: dd, delivered, amount: amt });
       const dl = daysLateOf(t);
       if (dl > 0) {
-        const delivered = dayOf(t.goods_delivered_date || t.goods_delivered);
-        const perDay = penRate((delivered || "").slice(0, 4));
+        const perDay = penRate(dd.slice(0, 4));
         const pts = dl * perDay;
         late++; lateDays += dl; penalty += pts;
-        lateList.push({ id: t.id, title: t.title, delivered, due: dayOf(t.delivery_date || t.due_date), days: dl, perDay, penalty: pts });
+        lateList.push({ id: t.id, title: t.title, delivered, due: dd, days: dl, perDay, penalty: pts });
       }
     } else {
-      openList.push({ id: t.id, title: t.title, due: dayOf(t.delivery_date || t.due_date) });
+      openList.push({ id: t.id, title: t.title, due: dd });
     }
   }
   const projectScore = assigned ? round1((100 * completed) / assigned) : null;
-  return { assigned, completed, open: assigned - completed, late, lateDays, penalty: round1(penalty), projectScore, openList, lateList };
-}
-
-// Projects completed within [start, end] → the completion bonus for this period.
-function completionInPeriod(u, tasks, start, end, rate) {
-  let count = 0, bonus = 0; const list = [];
-  for (const t of tasks || []) {
-    if (String(t.assign_to) !== String(u.id)) continue;
-    if (String(t.status || "").toLowerCase().trim() !== "completed") continue;
-    const cd = completedDay(t);
-    if (!cd || cd < start || cd > end) continue;
-    const amt = rate(cd.slice(0, 4));
-    count++; bonus += amt;
-    list.push({ id: t.id, title: t.title, completed: cd, amount: amt });
-  }
-  return { count, bonus, list };
+  return { assigned, completed, open: assigned - completed, projectScore, completionCount: completed, completionBonus, completionList, late, lateDays, penalty: round1(penalty), openList, lateList };
 }
 
 const attScore = (c) => { const w = c.daysOnTime + c.daysLate + c.daysAbsent; return w ? (100 * (c.daysOnTime + LATE_DAY_CREDIT * c.daysLate)) / w : null; };
@@ -156,8 +148,8 @@ export function buildReport({ users, tasks, attendance, leaves, profiles, office
   const people = users.filter(u => !["ceo", "admin"].includes(String(u.role || "").toLowerCase()) && !/demo/i.test(String(u.designation || "")));
 
   const rows = people.map(u => {
-    const proj = projectStats(u, tasks, penaltyRate);                         // all-time
-    const comp = completionInPeriod(u, tasks, period.start, period.end, completionRate);  // this period
+    // Projects filtered to the period by Delivery Date (use the nominal end so future-dated deliveries this period still count).
+    const proj = projectStatsInPeriod(u, tasks, period.start, period.nominalEnd, completionRate, penaltyRate);
     const att = attendanceInRange(u, period.start, period.end, ctx);
     const aScore = attScore(att);
     const byMonth = {};
@@ -165,10 +157,11 @@ export function buildReport({ users, tasks, attendance, leaves, profiles, office
       const [yy, mm] = ym.split("-").map(Number);
       const ms = `${ym}-01`, me0 = `${ym}-${pad(lastDay(yy, mm))}`, me = me0 > now ? now : me0;
       const a = attendanceInRange(u, ms, me, ctx);
-      byMonth[ym] = { ...a, attendanceScore: round1(attScore(a)), overall: withPenalty(overallOf(attScore(a), proj.projectScore), proj.penalty) };
+      const mp = projectStatsInPeriod(u, tasks, ms, `${ym}-${pad(lastDay(yy, mm))}`, completionRate, penaltyRate);
+      byMonth[ym] = { ...a, attendanceScore: round1(attScore(a)), overall: withPenalty(overallOf(attScore(a), mp.projectScore), mp.penalty) };
     }
     return { id: u.id, name: u.name, designation: u.designation || u.role || "", ...att, workDays: att.daysOnTime + att.daysLate + att.daysAbsent,
-      attendanceScore: round1(aScore), ...proj, completionCount: comp.count, completionBonus: comp.bonus, completionList: comp.list,
+      attendanceScore: round1(aScore), ...proj,
       overall: withPenalty(overallOf(aScore, proj.projectScore), proj.penalty), byMonth };
   });
 
@@ -255,7 +248,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
   // ── PDF pieces ──
   const tileH = (label, value, color, bg) => `<div class="tile" style="background:${bg};border-color:${color}55"><div class="tl">${label}</div><div class="tv" style="color:${color}">${value}</div></div>`;
   const legendH = `<div class="legend"><b>How the score works:</b> ${WEIGHT_ATTENDANCE * 100}% attendance + ${WEIGHT_PROJECTS * 100}% project completion.
-    Project completion (all-time) = ✅ completed ÷ 📋 awarded projects assigned to the person. 💵 every completed project this period = a ৳${curBonus.completion} bonus (paid with the salary). 🔴 delivered after the Delivery Date = −${curBonus.latePenalty} score point(s) per day late (deducted from the score).
+    Project completion (this period) = ✅ completed ÷ 📋 awarded projects whose Delivery Date falls in the period. 💵 each completed project = a ৳${curBonus.completion} bonus (paid with the salary). 🔴 delivered after the Delivery Date = −${curBonus.latePenalty} score point(s) per day late (deducted from the score).
     Attendance (same rules as the Attendance page): ✅ on time = full · ⏰ late = ${LATE_DAY_CREDIT * 100}% · ❌ absent = zero · 🌴 approved leave = not counted.
     Grades: <span class="pill" style="background:#16a34a">A</span> 90+ · <span class="pill" style="background:#65a30d">B</span> 75–89 · <span class="pill" style="background:#d97706">C</span> 60–74 · <span class="pill" style="background:#dc2626">D</span> below 60.</div>`;
   const stamp = () => new Date().toLocaleString("en-GB");
@@ -348,7 +341,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
           <Btn onClick={exportPdf} disabled={!ranked.length || !!pdfBusy}>⬇ PDF report</Btn>
         </div>
         <div style={{ ...muted, marginTop: 10 }}>
-          Score = <b>{WEIGHT_ATTENDANCE * 100}% attendance</b> over the chosen period (on-time days; late counts {LATE_DAY_CREDIT * 100}%, absent zero; approved leave not counted) + <b>{WEIGHT_PROJECTS * 100}% project completion</b> (completed ÷ awarded projects assigned, all-time). Every project completed in the period earns a <b>৳{curBonus.completion} completion bonus</b> (paid with the salary); the <b>#1</b> of the period earns a <b>৳{curBonus.rank1} bonus</b>. A project delivered <b>after</b> its Delivery Date loses <b>{curBonus.latePenalty} score point{curBonus.latePenalty === 1 ? "" : "s"} per day late</b>. All three are set below, per year.
+          Score = <b>{WEIGHT_ATTENDANCE * 100}% attendance</b> over the chosen period (on-time days; late counts {LATE_DAY_CREDIT * 100}%, absent zero; approved leave not counted) + <b>{WEIGHT_PROJECTS * 100}% project completion</b> (completed ÷ awarded projects whose Delivery Date falls in the selected period). Every project completed in the period earns a <b>৳{curBonus.completion} completion bonus</b> (paid with the salary); the <b>#1</b> of the period earns a <b>৳{curBonus.rank1} bonus</b>. A project delivered <b>after</b> its Delivery Date loses <b>{curBonus.latePenalty} score point{curBonus.latePenalty === 1 ? "" : "s"} per day late</b>. All three are set below, per year.
         </div>
       </Card>
 
@@ -421,7 +414,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
               </div>];
           })} />
         <div style={{ ...muted, marginTop: 10 }}>
-          <b>Projects:</b> 📋 awarded &amp; assigned (all-time) · ✅ completed · ⏳ still open · 💵 completed this period (৳{curBonus.completion} bonus each) · 🔴 late penalty.
+          <b>Projects (Delivery Date in {periodLabel}):</b> 📋 awarded &amp; assigned · ✅ completed · ⏳ still open · 💵 completed (৳{curBonus.completion} bonus each) · 🔴 late penalty.
           &nbsp; <b>Attendance ({periodLabel}):</b> ✅ on time · ⏰ late · ❌ absent · 🌴 approved leave.
         </div>
         {unranked.length > 0 && <div style={{ ...muted, marginTop: 10 }}>Not ranked (no awarded projects and no attendance in this period): {unranked.map(r => r.name).join(", ")}.</div>}
@@ -473,14 +466,15 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
               <div style={{ flex: 1 }} />
               <Btn variant="ghost" onClick={() => setShowList(v => !v)}>{showList ? "Hide" : "Show"}</Btn>
             </div>
-            <div style={{ ...muted, marginTop: 4 }}>Every project completed in this period earns the employee the completion bonus. Total here: <b style={{ color: COLORS.text }}>৳{totalBonus.toLocaleString()}</b>. It is paid with the salary (Salary &amp; Expense Report → the month it was completed).</div>
+            <div style={{ ...muted, marginTop: 4 }}>Projects whose Delivery Date falls in this period and are completed earn the employee the completion bonus. Total here: <b style={{ color: COLORS.text }}>৳{totalBonus.toLocaleString()}</b>. It is paid with the salary.</div>
             {showList && (
               <div style={{ marginTop: 14 }}>
-                <DataTable COLORS={COLORS} minWidth={720} empty="No projects completed in this period."
-                  headers={["Employee", "Tender ID", "Project", "Completed", "Bonus"]}
+                <DataTable COLORS={COLORS} minWidth={800} empty="No completed projects with a Delivery Date in this period."
+                  headers={["Employee", "Tender ID", "Project", "Delivery date", "Delivered", "Bonus"]}
                   rows={withBonus.flatMap(r => r.completionList.map(x => [
-                    <b>{r.name}</b>, x.id, <div style={{ maxWidth: 360 }}>{x.title}</div>,
-                    <span style={{ whiteSpace: "nowrap", color: COLORS.success, fontWeight: 600 }}>{x.completed || "—"}</span>,
+                    <b>{r.name}</b>, x.id, <div style={{ maxWidth: 340 }}>{x.title}</div>,
+                    <span style={{ whiteSpace: "nowrap" }}>{x.due || "—"}</span>,
+                    <span style={{ whiteSpace: "nowrap", color: COLORS.success, fontWeight: 600 }}>{x.delivered || "—"}</span>,
                     <b style={{ color: "#7c3aed", whiteSpace: "nowrap" }}>৳{(x.amount || 0).toLocaleString()}</b>,
                   ]))} />
               </div>
