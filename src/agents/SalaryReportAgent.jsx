@@ -32,17 +32,17 @@ const showDate = (paidAt) => { const d = parsePaid(paidAt); return !d ? String(p
 // Saved as "01 Nov 2026, 12:00" — readable in Payroll and the same on every computer.
 const paidAtFor = (date) => { const [y, mo, d] = date.split("-").map(Number); return `${String(d).padStart(2, "0")} ${MONTHS[mo - 1][0].toUpperCase()}${MONTHS[mo - 1].slice(1)} ${y}, 12:00`; };
 
-// Early-delivery bonus: for each project this employee completed where the Goods Delivered date is before the
-// Delivery Date AND falls in this salary month, the employee earns the early-delivery bonus set by the CEO for
-// that year (Employee Performance → Bonus settings). Paid once, in the month it was delivered.
+// Completion bonus: for each project this employee completed in this salary month, they earn the completion
+// bonus set by the CEO for that year (Employee Performance → Bonus settings). Paid once, in the month completed.
 const dayOf = (s) => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(s || "")); return m ? m[1] : null; };
-function earlyBonus(userId, month, tasks, bonusCfg) {
+const completedDay = (t) => dayOf(t.goods_delivered_date || t.goods_delivered || t.completed_at || t.submitted_at || t.updated_at || t.due_date);
+function completionBonus(userId, month, tasks, bonusCfg) {
   const list = [];
   for (const t of tasks || []) {
     if (String(t.assign_to) !== String(userId)) continue;
     if (String(t.status || "").toLowerCase().trim() !== "completed") continue;
-    const got = dayOf(t.goods_delivered_date || t.goods_delivered), due = dayOf(t.delivery_date || t.due_date);
-    if (got && due && got < due && got.slice(0, 7) === month) list.push({ id: t.id, title: t.title, delivered: got, amount: bonusFor(bonusCfg, got.slice(0, 4)).early });
+    const cd = completedDay(t);
+    if (cd && cd.slice(0, 7) === month) list.push({ id: t.id, title: t.title, completed: cd, amount: bonusFor(bonusCfg, cd.slice(0, 4)).completion });
   }
   return { count: list.length, amount: list.reduce((s, x) => s + x.amount, 0), list };
 }
@@ -61,7 +61,7 @@ export default function SalaryReportAgent({ users = [], profiles = [], tasks = [
   // Bank account form: { userId, value }; saved values are kept here until the app reloads profiles
   const [bankForm, setBankForm] = useState(null);
   const [bankSaved, setBankSaved] = useState({});
-  const [bonusCfg, setBonusCfg] = useState({});   // early-delivery bonus amounts set by the CEO per year
+  const [bonusCfg, setBonusCfg] = useState({});   // completion bonus amounts set by the CEO per year
   useEffect(() => { loadBonusCfg(apiBase, apiKey).then(({ cfg }) => setBonusCfg(cfg)).catch(() => {}); }, [apiBase, apiKey]);
   const field = fieldStyle(COLORS);
   const muted = { fontSize: 12, color: COLORS.textMuted };
@@ -133,7 +133,7 @@ export default function SalaryReportAgent({ users = [], profiles = [], tasks = [
       const dup = mine.some((p, i) => mine.some((q, j) => j > i && t(p) != null && t(q) != null && Math.abs(t(p) - t(q)) < 10 * 60000));
       const prof = profiles.find(p => String(p.user_id) === String(u.id)) || {};
       const bank = String(bankSaved[u.id] ?? prof.bank_account ?? "").trim();
-      const bonus = earlyBonus(u.id, month, tasks, bonusCfg);
+      const bonus = completionBonus(u.id, month, tasks, bonusCfg);
       return { id: u.id, name: u.name, designation: u.designation || u.role || "", base: base[u.id] || 0, bank, pays: mine, paid: mine.length > 0, dup,
         bonus: bonus.amount, bonusCount: bonus.count, bonusList: bonus.list, total: (base[u.id] || 0) + bonus.amount };
     }).sort((a, b) => b.paid - a.paid || a.name.localeCompare(b.name));
@@ -145,14 +145,14 @@ export default function SalaryReportAgent({ users = [], profiles = [], tasks = [
   const status = (x) => x.paid ? (x.dup ? `⚠️ Paid twice? (${x.pays.length} payments)` : x.pays.length > 1 ? `Paid (${x.pays.length} payments)` : "Paid") : "Not paid yet";
   const paidOn = (x) => x.pays.map(p => showDate(p.paid_at)).join(", ");
 
-  const exportCsv = () => downloadCsv(`salary-report-${month}.csv`, ["Employee", "Designation", "Salary bank account", "Base salary (BDT)", "Early-delivery bonus (BDT)", "Total this month (BDT)", "Paid on", "Status"],
+  const exportCsv = () => downloadCsv(`salary-report-${month}.csv`, ["Employee", "Designation", "Salary bank account", "Base salary (BDT)", "Completion bonus (BDT)", "Total this month (BDT)", "Paid on", "Status"],
     r.rows.map(x => [x.name, x.designation, x.bank, x.base || "", x.bonus || "", x.total || "", paidOn(x), status(x)]));
   const exportPdf = () => openPdfReport({
     title: `Salary Report — ${label}`,
     filename: `Salary Report - ${label}.pdf`,
-    subtitle: "Who was paid, when, to which bank account, plus early-delivery bonus",
-    tiles: [{ label: "Employees paid", value: r.paidCount }, { label: "Not paid yet", value: r.unpaid }, { label: "Early-delivery bonus", value: fmtMoney(r.bonusTotal) }],
-    sections: [{ heading: "Employees", note: "Base salary = the amount set in Payroll. Early-delivery bonus = the per-year amount set in Employee Performance, for each project delivered before its Delivery Date this month. Total = base + bonus.",
+    subtitle: "Who was paid, when, to which bank account, plus completion bonus",
+    tiles: [{ label: "Employees paid", value: r.paidCount }, { label: "Not paid yet", value: r.unpaid }, { label: "Completion bonus", value: fmtMoney(r.bonusTotal) }],
+    sections: [{ heading: "Employees", note: "Base salary = the amount set in Payroll. Completion bonus = the per-year amount set in Employee Performance, for each project completed this month. Total = base + bonus.",
                  html: htmlTable(["Employee", "Designation", "Bank account", "Base salary", "Bonus", "Total", "Paid on", "Status"],
                    r.rows.map(x => [x.name, x.designation, x.bank || "—", x.base ? fmtMoney(x.base) : "—", x.bonus ? fmtMoney(x.bonus) : "—", x.total ? fmtMoney(x.total) : "—", paidOn(x) || "—", status(x)]), [3, 4, 5]) }],
   });
@@ -215,7 +215,7 @@ export default function SalaryReportAgent({ users = [], profiles = [], tasks = [
       <div style={{ display: "flex", gap: 12, flexWrap: "wrap" }}>
         <StatTile COLORS={COLORS} label={`Employees paid · ${label}`} value={payments ? r.paidCount : "…"} color={COLORS.success} />
         <StatTile COLORS={COLORS} label="Not paid yet" value={payments ? r.unpaid : "…"} color={r.unpaid ? COLORS.warning : undefined} />
-        <StatTile COLORS={COLORS} label={`🎁 Early-delivery bonus · ${r.bonusEmployees} staff`} value={payments ? fmtMoney(r.bonusTotal) : "…"} color={r.bonusTotal ? "#7c3aed" : undefined} />
+        <StatTile COLORS={COLORS} label={`🎁 Completion bonus · ${r.bonusEmployees} staff`} value={payments ? fmtMoney(r.bonusTotal) : "…"} color={r.bonusTotal ? "#7c3aed" : undefined} />
         <StatTile COLORS={COLORS} label="Bank account missing" value={payments ? r.noBank : "…"} color={r.noBank ? COLORS.warning : undefined} />
       </div>
 
@@ -224,10 +224,10 @@ export default function SalaryReportAgent({ users = [], profiles = [], tasks = [
         <div style={{ ...muted, marginBottom: 10 }}>
           After paying salaries, click <b>✓ Record payment</b> and choose the date (or use <b>✓ Pay Full</b> in Payroll). A wrong date can be changed with <b>✏️ Change date</b>,
           and a payment saved by mistake removed with <b>🗑 Remove</b>. Add each person's salary account with <b>＋ Add</b> in the Bank account column (it is saved in their profile).
-          <br /><b>🎁 Bonus (early)</b> = the early-delivery bonus (set in Employee Performance → Bonus settings, per year) for each project delivered before its Delivery Date this month. Pay <b>base + bonus</b>.
+          <br /><b>🎁 Bonus (completion)</b> = the completion bonus (set in Employee Performance → Bonus settings, per year) for each project completed this month. Pay <b>base + bonus</b>.
         </div>
         <DataTable COLORS={COLORS} rightCols={[3, 4]} minWidth={1020} empty={payments ? "No payroll data for this month." : "Loading…"}
-          headers={["Employee", "Designation", "Bank account", "Base salary", "Bonus (early)", "Paid on", "Status"]}
+          headers={["Employee", "Designation", "Bank account", "Base salary", "Bonus (completion)", "Paid on", "Status"]}
           rows={r.rows.map(x => [<b>{x.name}</b>, x.designation, bankCell(x), x.base ? fmtMoney(x.base) : "—",
             x.bonus ? <span style={{ whiteSpace: "nowrap", color: "#7c3aed", fontWeight: 600 }} title={x.bonusList.map(b => `${b.id} · ${b.title}`).join("\n")}>৳{x.bonus.toLocaleString()} <span style={{ color: COLORS.textMuted, fontWeight: 400 }}>({x.bonusCount})</span></span> : <span style={{ color: COLORS.textMuted }}>—</span>,
             x.paid ? <span style={{ whiteSpace: "nowrap" }}>{paidOn(x)}</span> : "—", statusCell(x)])} />

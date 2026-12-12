@@ -1,27 +1,27 @@
 import { useState, useMemo, useEffect } from "react";
-import { thisMonth, monthLabel, shortMonth, agentCall, downloadPdfFromHtml, esc, StatTile, DataTable, field as fieldStyle } from "./agentKit.jsx";
+import { thisMonth, shortMonth, agentCall, downloadPdfFromHtml, esc, StatTile, DataTable, field as fieldStyle } from "./agentKit.jsx";
 import { grade, pct, tenderChips, dayChips, barH, gradePill, medalTxt, PDF_CSS, makeSnapshot, downloadEvalPdf, loadReports, sendReport, bonusFor, loadBonusCfg, saveBonusCfg, DEFAULT_BONUS } from "./perfReports.jsx";
 export { grade };
 
 // Employee Performance — ranks employees from two things the app already records:
 //   1. Project completion (all-time): of the projects awarded & assigned to the person, how many they completed.
-//   2. Attendance (for the chosen month / year): on time, late, absent — using the app's own attendance rules.
-// Overall = 70% attendance + 30% project completion. A project delivered before its Delivery Date earns the
-// employee a ৳1000 bonus (shown in the Salary agent). The score is calculated; the free AI only writes the words.
+//   2. Attendance (for the chosen period: week / month / quarter / 6 months / year) — the app's own attendance rules.
+// Overall = 70% attendance + 30% project completion, minus the late-delivery penalty. Every completed project
+// earns the employee a completion bonus (paid with the salary). The score is calculated; the AI only writes words.
 
 const WEIGHT_ATTENDANCE = 0.7, WEIGHT_PROJECTS = 0.3;   // attendance-heavy
 const LATE_DAY_CREDIT = 0.6;      // a late arrival counts 60% of an on-time day; an absent day counts 0
-export const PERF_RULES = { WEIGHT_PROJECTS, WEIGHT_ATTENDANCE, LATE_DAY_CREDIT };   // bonus amounts are set by the CEO per year
+export const PERF_RULES = { WEIGHT_PROJECTS, WEIGHT_ATTENDANCE, LATE_DAY_CREDIT };
 
 const round1 = (v) => (v == null ? null : Math.round(v * 10) / 10);
+const pad = (n) => String(n).padStart(2, "0");
 const dayOf = (s) => { const m = /^(\d{4}-\d{2}-\d{2})/.exec(String(s || "")); return m ? m[1] : null; };
-// "Delivered early" = the Goods Delivered date is before the Delivery Date (by calendar day).
-export const deliveredEarly = (t) => {
-  const got = dayOf(t.goods_delivered_date || t.goods_delivered);
-  const due = dayOf(t.delivery_date || t.due_date);
-  return !!(got && due && got < due);
-};
-// "Delivered late" = Goods Delivered date is after the Delivery Date. Returns the number of days late (0 if on time / early / unknown).
+const todayStr = () => { const d = new Date(); return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`; };
+const lastDay = (y, m) => new Date(y, m, 0).getDate();   // m is 1–12
+// When a project counts as "completed" (best available date).
+const completedDay = (t) => dayOf(t.goods_delivered_date || t.goods_delivered || t.completed_at || t.submitted_at || t.updated_at || t.due_date);
+
+// Days a completed project was delivered late (0 if on time / early / unknown) — drives the score penalty.
 export const daysLateOf = (t) => {
   const got = dayOf(t.goods_delivered_date || t.goods_delivered);
   const due = dayOf(t.delivery_date || t.due_date);
@@ -29,13 +29,52 @@ export const daysLateOf = (t) => {
   return Math.max(0, Math.round((new Date(got + "T00:00:00") - new Date(due + "T00:00:00")) / 86400000));
 };
 
-// All-time project completion for one employee: of the projects awarded & assigned to them, how many are completed,
-// and how many of those were delivered early (each early one = a ৳1000 bonus).
-export function projectStats(u, tasks, earlyRate, penaltyRate) {
-  const rate = typeof earlyRate === "function" ? earlyRate : () => DEFAULT_BONUS.early;   // ৳ for an early project, by delivery year
-  const penRate = typeof penaltyRate === "function" ? penaltyRate : () => DEFAULT_BONUS.latePenalty;  // score points lost per day late
-  let assigned = 0, completed = 0, early = 0, bonus = 0, late = 0, lateDays = 0, penalty = 0;
-  const earlyList = [], openList = [], lateList = [];
+// ── Period helpers (week / month / quarter / half / year) ──
+export const PERIODS = [["week", "Weekly"], ["month", "Monthly"], ["quarter", "Quarterly"], ["half", "6 Months"], ["year", "Yearly"]];
+const MON = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const FULLMON = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const fmtD = (s) => { const [y, m, d] = s.split("-"); return `${+d} ${MON[+m - 1]} ${y}`; };
+function monthsInRange(start, end) {
+  const out = []; let y = +start.slice(0, 4), m = +start.slice(5, 7); const ey = +end.slice(0, 4), em = +end.slice(5, 7);
+  while (y < ey || (y === ey && m <= em)) { out.push(`${y}-${pad(m)}`); m++; if (m > 12) { m = 1; y++; } }
+  return out;
+}
+// Resolve a period type + a reference day into a date range, a label and the months it spans.
+export function resolvePeriod(type, ref, now) {
+  const d = new Date((ref || now) + "T00:00:00");
+  const y = d.getFullYear(), m = d.getMonth() + 1;
+  let start, end, label;
+  if (type === "week") {
+    const dow = (d.getDay() + 6) % 7;                 // Monday = 0
+    const mon = new Date(d); mon.setDate(d.getDate() - dow);
+    const sun = new Date(mon); sun.setDate(mon.getDate() + 6);
+    start = `${mon.getFullYear()}-${pad(mon.getMonth() + 1)}-${pad(mon.getDate())}`;
+    end = `${sun.getFullYear()}-${pad(sun.getMonth() + 1)}-${pad(sun.getDate())}`;
+    label = `Week of ${fmtD(start)} – ${fmtD(end)}`;
+  } else if (type === "quarter") {
+    const q = Math.floor((m - 1) / 3), sm = q * 3 + 1, em = q * 3 + 3;
+    start = `${y}-${pad(sm)}-01`; end = `${y}-${pad(em)}-${pad(lastDay(y, em))}`;
+    label = `Q${q + 1} ${y} (${MON[sm - 1]}–${MON[em - 1]})`;
+  } else if (type === "half") {
+    const sm = m <= 6 ? 1 : 7, em = m <= 6 ? 6 : 12;
+    start = `${y}-${pad(sm)}-01`; end = `${y}-${pad(em)}-${pad(lastDay(y, em))}`;
+    label = `${MON[sm - 1]}–${MON[em - 1]} ${y}`;
+  } else if (type === "year") {
+    start = `${y}-01-01`; end = `${y}-12-31`; label = `Year ${y}`;
+  } else {                                            // month
+    start = `${y}-${pad(m)}-01`; end = `${y}-${pad(m)}-${pad(lastDay(y, m))}`;
+    label = `${FULLMON[m - 1]} ${y}`;
+  }
+  const cappedEnd = end > now ? now : end;            // never count future days
+  const months = cappedEnd >= start ? monthsInRange(start, cappedEnd) : [];
+  return { type, start, end: cappedEnd, nominalEnd: end, label, months, year: +start.slice(0, 4), key: `${type}:${start}` };
+}
+
+// All-time project completion + late penalty for one employee.
+export function projectStats(u, tasks, penaltyRate) {
+  const penRate = typeof penaltyRate === "function" ? penaltyRate : () => DEFAULT_BONUS.latePenalty;
+  let assigned = 0, completed = 0, late = 0, lateDays = 0, penalty = 0;
+  const openList = [], lateList = [];
   for (const t of tasks || []) {
     if (String(t.assign_to) !== String(u.id)) continue;
     const st = String(t.status || "").toLowerCase().trim();
@@ -43,110 +82,101 @@ export function projectStats(u, tasks, earlyRate, penaltyRate) {
     assigned++;
     if (st === "completed") {
       completed++;
-      const delivered = dayOf(t.goods_delivered_date || t.goods_delivered);
-      const due = dayOf(t.delivery_date || t.due_date);
-      if (deliveredEarly(t)) {
-        const amt = rate((delivered || "").slice(0, 4));
-        early++; bonus += amt;
-        earlyList.push({ id: t.id, title: t.title, delivered, due, amount: amt });
-      } else {
-        const dl = daysLateOf(t);
-        if (dl > 0) {
-          const perDay = penRate((delivered || "").slice(0, 4));
-          const pts = dl * perDay;
-          late++; lateDays += dl; penalty += pts;
-          lateList.push({ id: t.id, title: t.title, delivered, due, days: dl, perDay, penalty: pts });
-        }
+      const dl = daysLateOf(t);
+      if (dl > 0) {
+        const delivered = dayOf(t.goods_delivered_date || t.goods_delivered);
+        const perDay = penRate((delivered || "").slice(0, 4));
+        const pts = dl * perDay;
+        late++; lateDays += dl; penalty += pts;
+        lateList.push({ id: t.id, title: t.title, delivered, due: dayOf(t.delivery_date || t.due_date), days: dl, perDay, penalty: pts });
       }
     } else {
       openList.push({ id: t.id, title: t.title, due: dayOf(t.delivery_date || t.due_date) });
     }
   }
   const projectScore = assigned ? round1((100 * completed) / assigned) : null;
-  return { assigned, completed, open: assigned - completed, early, bonus, late, lateDays, penalty: round1(penalty), projectScore, earlyList, openList, lateList };
+  return { assigned, completed, open: assigned - completed, late, lateDays, penalty: round1(penalty), projectScore, openList, lateList };
+}
+
+// Projects completed within [start, end] → the completion bonus for this period.
+function completionInPeriod(u, tasks, start, end, rate) {
+  let count = 0, bonus = 0; const list = [];
+  for (const t of tasks || []) {
+    if (String(t.assign_to) !== String(u.id)) continue;
+    if (String(t.status || "").toLowerCase().trim() !== "completed") continue;
+    const cd = completedDay(t);
+    if (!cd || cd < start || cd > end) continue;
+    const amt = rate(cd.slice(0, 4));
+    count++; bonus += amt;
+    list.push({ id: t.id, title: t.title, completed: cd, amount: amt });
+  }
+  return { count, bonus, list };
 }
 
 const attScore = (c) => { const w = c.daysOnTime + c.daysLate + c.daysAbsent; return w ? (100 * (c.daysOnTime + LATE_DAY_CREDIT * c.daysLate)) / w : null; };
 const overallOf = (att, proj) => (att != null && proj != null) ? WEIGHT_ATTENDANCE * att + WEIGHT_PROJECTS * proj : (att != null ? att : proj);
 
-// Attendance for one employee in one month, using the app's own day-by-day rules.
-function attendanceCounts(u, ym, ctx) {
+// Attendance for one employee over an arbitrary [start, end] date range (day-by-day, app rules).
+function attendanceInRange(u, start, end, ctx) {
   const { attendance, leaves, officeConfig, getStats, startDate } = ctx;
-  const [y, m] = ym.split("-").map(Number);
   const c = { daysOnTime: 0, daysLate: 0, daysAbsent: 0, daysLeave: 0 };
-  const start = startDate(u);
-  if (start && getStats) {
-    const days = new Date(y, m, 0).getDate();
+  const join = startDate(u);
+  if (!join || !getStats || end < start) return c;
+  const lo = join > start ? join : start;            // ignore days before the person started using the app
+  let y = +start.slice(0, 4), m = +start.slice(5, 7); const ey = +end.slice(0, 4), em = +end.slice(5, 7);
+  while (y < ey || (y === ey && m <= em)) {
+    const days = lastDay(y, m);
     const { dayRows } = getStats(u, y, m, days, attendance, leaves, officeConfig);
     for (const r of dayRows) {
-      if (r.dateStr < start) continue;            // before this person started using the app
+      if (r.dateStr < lo || r.dateStr > end) continue;
       if (r.status === "On Time") c.daysOnTime++;
       else if (r.status === "Late") c.daysLate++;
       else if (r.status === "Absent") c.daysAbsent++;
       else if (r.status === "LWP") c.daysLeave++;
     }
+    m++; if (m > 12) { m = 1; y++; }
   }
   return c;
 }
 
-function monthsOfYear(year) {
-  const now = thisMonth();
-  const out = [];
-  for (let m = 1; m <= 12; m++) {
-    const ym = `${year}-${String(m).padStart(2, "0")}`;
-    if (ym <= now) out.push(ym);
-  }
-  return out;
-}
-
-export function buildReport({ users, tasks, attendance, leaves, profiles, officeConfig, getStats, mode, month, year, bonusCfg = {} }) {
-  const defYr = (mode === "year" ? year : String(month).slice(0, 4));
-  const earlyRate = (yr) => bonusFor(bonusCfg, yr || defYr).early;
-  const penaltyRate = (yr) => bonusFor(bonusCfg, yr || defYr).latePenalty;
-  // Final score = (70% attendance + 30% completion) minus the all-time late-delivery penalty, floored at 0.
+export function buildReport({ users, tasks, attendance, leaves, profiles, officeConfig, getStats, periodType, refDate, bonusCfg = {} }) {
+  const now = todayStr();
+  const period = resolvePeriod(periodType, refDate, now);
+  const completionRate = (yr) => bonusFor(bonusCfg, yr || period.year).completion;
+  const penaltyRate = (yr) => bonusFor(bonusCfg, yr || period.year).latePenalty;
   const withPenalty = (base, pen) => (base == null ? null : round1(Math.max(0, base - (pen || 0))));
-  // Attendance counts from the later of: joining date, and the person's first check-in in the app
-  // (days before the app was in use would otherwise all look "absent").
+
   const firstCheckIn = {};
-  for (const a of attendance) {
-    if (!a.date) continue;
-    const k = String(a.user_id);
-    if (!firstCheckIn[k] || a.date < firstCheckIn[k]) firstCheckIn[k] = a.date;
-  }
+  for (const a of attendance) { if (!a.date) continue; const k = String(a.user_id); if (!firstCheckIn[k] || a.date < firstCheckIn[k]) firstCheckIn[k] = a.date; }
   const joinDate = {};
   for (const p of profiles || []) if (p.joining_date && /^\d{4}-\d{2}-\d{2}/.test(p.joining_date)) joinDate[String(p.user_id)] = p.joining_date.slice(0, 10);
-  const startDate = (u) => {
-    const first = firstCheckIn[String(u.id)];
-    if (!first) return null;
-    const j = joinDate[String(u.id)];
-    return j && j > first ? j : first;
-  };
+  const startDate = (u) => { const first = firstCheckIn[String(u.id)]; if (!first) return null; const j = joinDate[String(u.id)]; return j && j > first ? j : first; };
   const ctx = { attendance, leaves, officeConfig, getStats, startDate };
-  const months = mode === "year" ? monthsOfYear(year) : [month];
-  // Not ranked: CEO / admin and demo / test accounts (designation "Demo").
+  const multi = period.months.length > 1;
   const people = users.filter(u => !["ceo", "admin"].includes(String(u.role || "").toLowerCase()) && !/demo/i.test(String(u.designation || "")));
 
   const rows = people.map(u => {
-    const proj = projectStats(u, tasks, earlyRate, penaltyRate);     // all-time, same for every month
-    const att = { daysOnTime: 0, daysLate: 0, daysAbsent: 0, daysLeave: 0 };
+    const proj = projectStats(u, tasks, penaltyRate);                         // all-time
+    const comp = completionInPeriod(u, tasks, period.start, period.end, completionRate);  // this period
+    const att = attendanceInRange(u, period.start, period.end, ctx);
+    const aScore = attScore(att);
     const byMonth = {};
-    for (const ym of months) {
-      const a = attendanceCounts(u, ym, ctx);
-      const aScore = attScore(a);
-      byMonth[ym] = { ...a, attendanceScore: round1(aScore), overall: withPenalty(overallOf(aScore, proj.projectScore), proj.penalty) };
-      att.daysOnTime += a.daysOnTime; att.daysLate += a.daysLate; att.daysAbsent += a.daysAbsent; att.daysLeave += a.daysLeave;
+    if (multi) for (const ym of period.months) {
+      const [yy, mm] = ym.split("-").map(Number);
+      const ms = `${ym}-01`, me0 = `${ym}-${pad(lastDay(yy, mm))}`, me = me0 > now ? now : me0;
+      const a = attendanceInRange(u, ms, me, ctx);
+      byMonth[ym] = { ...a, attendanceScore: round1(attScore(a)), overall: withPenalty(overallOf(attScore(a), proj.projectScore), proj.penalty) };
     }
-    const attendanceScore = attScore(att);
-    const workDays = att.daysOnTime + att.daysLate + att.daysAbsent;
-    return { id: u.id, name: u.name, designation: u.designation || u.role || "", ...att, workDays,
-      attendanceScore: round1(attendanceScore), ...proj, overall: withPenalty(overallOf(attendanceScore, proj.projectScore), proj.penalty), byMonth };
+    return { id: u.id, name: u.name, designation: u.designation || u.role || "", ...att, workDays: att.daysOnTime + att.daysLate + att.daysAbsent,
+      attendanceScore: round1(aScore), ...proj, completionCount: comp.count, completionBonus: comp.bonus, completionList: comp.list,
+      overall: withPenalty(overallOf(aScore, proj.projectScore), proj.penalty), byMonth };
   });
 
   const ranked = rows.filter(r => r.overall != null).sort((a, b) =>
-    b.overall - a.overall || b.completed - a.completed || b.early - a.early || b.daysOnTime - a.daysOnTime || a.name.localeCompare(b.name));
+    b.overall - a.overall || b.completed - a.completed || b.completionCount - a.completionCount || b.daysOnTime - a.daysOnTime || a.name.localeCompare(b.name));
   ranked.forEach((r, i) => { r.rank = i + 1; });
   const unranked = rows.filter(r => r.overall == null);
-  return { months, ranked, unranked };
+  return { period, months: period.months, ranked, unranked };
 }
 
 function Chip({ icon, n, label, color, bg }) {
@@ -160,52 +190,42 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
   const muted = { fontSize: 12, color: COLORS.textMuted };
   const h3 = { margin: "0 0 10px", fontSize: 16, color: COLORS.text };
 
-  const [mode, setMode] = useState("month");
-  const [month, setMonth] = useState(thisMonth());
-  const [year, setYear] = useState(Number(thisMonth().slice(0, 4)));
-  const [ai, setAi] = useState({});          // key "month:2026-11" / "year:2026" → { [userId]: {summary, strengths, improve} }
+  const [periodType, setPeriodType] = useState("month");
+  const [refDate, setRefDate] = useState(todayStr());
+  const [ai, setAi] = useState({});
   const [busy, setBusy] = useState("");
   const [error, setError] = useState("");
-  // Bonus amounts, set by the CEO per year (perfReports: loadBonusCfg / saveBonusCfg).
   const [bonusCfg, setBonusCfg] = useState({});
   const [bonusRowId, setBonusRowId] = useState(null);
   const [editingBonus, setEditingBonus] = useState(false);
-  const [bonusDraft, setBonusDraft] = useState({ early: DEFAULT_BONUS.early, rank1: DEFAULT_BONUS.rank1, latePenalty: DEFAULT_BONUS.latePenalty });
+  const [bonusDraft, setBonusDraft] = useState({ completion: DEFAULT_BONUS.completion, rank1: DEFAULT_BONUS.rank1, latePenalty: DEFAULT_BONUS.latePenalty });
   const [savingBonus, setSavingBonus] = useState(false);
   const [bonusErr, setBonusErr] = useState("");
   useEffect(() => { loadBonusCfg(apiBase, apiKey).then(({ cfg, rowId }) => { setBonusCfg(cfg); setBonusRowId(rowId); }).catch(() => {}); }, [apiBase, apiKey]);
   const [showList, setShowList] = useState(false);
   const [showLate, setShowLate] = useState(false);
-  const [listWho, setListWho] = useState("");      // employee id shown in the late/missed list
-  const [listType, setListType] = useState("all"); // all | late | missed
 
-  const years = useMemo(() => {
-    const ys = new Set([Number(thisMonth().slice(0, 4))]);
-    for (const a of attendance) if (a.date) ys.add(Number(String(a.date).slice(0, 4)));
-    for (const t of tasks) if (t.assign_to && /^\d{4}/.test(String(t.due_date || ""))) ys.add(Number(String(t.due_date).slice(0, 4)));
-    return [...ys].filter(y => y >= 2020 && y <= Number(thisMonth().slice(0, 4))).sort((a, b) => b - a);
-  }, [attendance, tasks]);
-
-  const report = useMemo(() => buildReport({ users, tasks, attendance, leaves, profiles, officeConfig, getStats, mode, month, year, bonusCfg }),
-    [users, tasks, attendance, leaves, profiles, officeConfig, getStats, mode, month, year, bonusCfg]);
-  const bonusYear = mode === "year" ? String(year) : String(month).slice(0, 4);
+  const report = useMemo(() => buildReport({ users, tasks, attendance, leaves, profiles, officeConfig, getStats, periodType, refDate, bonusCfg }),
+    [users, tasks, attendance, leaves, profiles, officeConfig, getStats, periodType, refDate, bonusCfg]);
+  const period = report.period;
+  const periodLabel = period.label;
+  const bonusYear = String(period.year);
+  const periodKey = period.key;
+  const multi = report.months.length > 1;
   const curBonus = bonusFor(bonusCfg, bonusYear);
+
   async function saveBonus() {
     setSavingBonus(true); setBonusErr("");
     try {
-      const next = { ...bonusCfg, [bonusYear]: { early: Math.max(0, Math.round(Number(bonusDraft.early) || 0)), rank1: Math.max(0, Math.round(Number(bonusDraft.rank1) || 0)), latePenalty: Math.max(0, Number(bonusDraft.latePenalty) || 0) } };
+      const next = { ...bonusCfg, [bonusYear]: { completion: Math.max(0, Math.round(Number(bonusDraft.completion) || 0)), rank1: Math.max(0, Math.round(Number(bonusDraft.rank1) || 0)), latePenalty: Math.max(0, Number(bonusDraft.latePenalty) || 0) } };
       const id = await saveBonusCfg(apiBase, apiKey, next, bonusRowId);
       setBonusCfg(next); setBonusRowId(id); setEditingBonus(false);
     } catch (e) { setBonusErr(e.message); }
     setSavingBonus(false);
   }
 
-  const key = mode === "year" ? `year:${year}` : `month:${month}`;
+  const key = periodKey;
   const evals = ai[key] || {};
-  const isPartialYear = mode === "year" && report.months.length < 12;
-  const periodLabel = mode === "year"
-    ? (isPartialYear ? `${year} (year to date: ${report.months.length ? `${shortMonth(report.months[0])} – ${shortMonth(report.months[report.months.length - 1])}` : "no months yet"})` : `Year ${year}`)
-    : monthLabel(month);
   const { ranked, unranked } = report;
   const avg = ranked.length ? Math.round(ranked.reduce((s, r) => s + r.overall, 0) / ranked.length) : null;
 
@@ -216,11 +236,11 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
       const employees = ranked.map(r => ({
         id: r.id, name: r.name, designation: r.designation, rank: r.rank, of: ranked.length,
         overall_score: r.overall, grade: grade(r.overall).text,
-        projects: { score: r.projectScore, awarded_assigned: r.assigned, completed: r.completed, still_open: r.open, completed_early: r.early, early_bonus_tk: r.bonus, delivered_late: r.late, days_late_total: r.lateDays, score_penalty: r.penalty },
+        projects: { score: r.projectScore, awarded_assigned: r.assigned, completed: r.completed, still_open: r.open, completed_in_period: r.completionCount, completion_bonus_tk: r.completionBonus, delivered_late: r.late, days_late_total: r.lateDays, score_penalty: r.penalty },
         attendance: { score: r.attendanceScore, on_time_days: r.daysOnTime, late_days: r.daysLate, absent_days: r.daysAbsent, approved_leave_days: r.daysLeave },
-        ...(mode === "year" ? { monthly_scores: Object.fromEntries(report.months.map(ym => [shortMonth(ym), r.byMonth[ym]?.overall ?? null])) } : {}),
+        ...(multi ? { period_scores: Object.fromEntries(report.months.map(ym => [shortMonth(ym), r.byMonth[ym]?.overall ?? null])) } : {}),
       }));
-      const d = await agentCall(apiBase, apiKey, user, "perf_review", { period: periodLabel, period_type: mode, employees }, 170000);
+      const d = await agentCall(apiBase, apiKey, user, "perf_review", { period: periodLabel, period_type: periodType, employees }, 170000);
       const map = {};
       for (const e of d.evaluations || []) map[String(e.id)] = e;
       setAi(s => ({ ...s, [key]: map }));
@@ -232,24 +252,16 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
     setBusy("");
   }
 
-  // ── Downloads ──
-  const fileBase = mode === "year" ? `employee-performance-${year}` : `employee-performance-${month}`;
-
-  // ── PDF pieces (chips, bars, CSS and the evaluation sheet come from perfReports.jsx) ──
+  // ── PDF pieces ──
   const tileH = (label, value, color, bg) => `<div class="tile" style="background:${bg};border-color:${color}55"><div class="tl">${label}</div><div class="tv" style="color:${color}">${value}</div></div>`;
   const legendH = `<div class="legend"><b>How the score works:</b> ${WEIGHT_ATTENDANCE * 100}% attendance + ${WEIGHT_PROJECTS * 100}% project completion.
-    Project completion (all-time) = ✅ completed ÷ 📋 awarded projects assigned to the person. ⏱️ delivered before the Delivery Date = a ৳${curBonus.early} bonus (paid with the salary). 🔴 delivered after the Delivery Date = −${curBonus.latePenalty} score point(s) per day late (deducted from the score).
+    Project completion (all-time) = ✅ completed ÷ 📋 awarded projects assigned to the person. 💵 every completed project this period = a ৳${curBonus.completion} bonus (paid with the salary). 🔴 delivered after the Delivery Date = −${curBonus.latePenalty} score point(s) per day late (deducted from the score).
     Attendance (same rules as the Attendance page): ✅ on time = full · ⏰ late = ${LATE_DAY_CREDIT * 100}% · ❌ absent = zero · 🌴 approved leave = not counted.
     Grades: <span class="pill" style="background:#16a34a">A</span> 90+ · <span class="pill" style="background:#65a30d">B</span> 75–89 · <span class="pill" style="background:#d97706">C</span> 60–74 · <span class="pill" style="background:#dc2626">D</span> below 60.</div>`;
   const stamp = () => new Date().toLocaleString("en-GB");
 
-  // Main report: ranking (+ month-by-month for a year). No AI text and no tender lists here.
   const [pdfBusy, setPdfBusy] = useState("");
-  async function makePdf(label, fn) {
-    setPdfBusy(label); setError("");
-    try { await fn(); } catch (e) { setError("Could not make the PDF: " + e.message); }
-    setPdfBusy("");
-  }
+  async function makePdf(label, fn) { setPdfBusy(label); setError(""); try { await fn(); } catch (e) { setError("Could not make the PDF: " + e.message); } setPdfBusy(""); }
   const exportPdf = () => makePdf("Making the PDF report…", async () => {
     const best = ranked[0];
     const rankingRows = ranked.map(r => `<tr>
@@ -259,14 +271,16 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
       <td><div class="sub">Completion <b>${pct(r.projectScore)}</b></div>${tenderChips(r)}</td>
       <td><div class="sub">Score <b>${pct(r.attendanceScore)}</b></div>${dayChips(r)}</td></tr>`).join("");
     let monthly = "";
-    if (mode === "year") {
+    if (multi) {
       const cell = (v) => { if (v == null) return `<td class="c muted">—</td>`; const g = grade(v); return `<td class="c" style="background:${g.color}22;color:${g.color};font-weight:700">${Math.round(v)}</td>`; };
       monthly = `<h2>📈 Month by month — overall score</h2><table><thead><tr><th>Employee</th>${report.months.map(ym => `<th class="c">${esc(shortMonth(ym))}</th>`).join("")}</tr></thead>
         <tbody>${ranked.map(r => `<tr><td><b>${esc(r.name)}</b></td>${report.months.map(ym => cell(r.byMonth[ym]?.overall)).join("")}</tr>`).join("")}</tbody></table>`;
     }
     const notRanked = unranked.length ? `<p class="note">Not ranked (no awarded projects and no attendance in this period): ${esc(unranked.map(r => r.name).join(", "))}.</p>` : "";
+    const compTotal = ranked.reduce((t, r) => t + r.completionBonus, 0);
+    const compCount = ranked.reduce((t, r) => t + r.completionCount, 0);
     const html = `
-      <div class="head"><h1>🏆 Employee Performance — ${esc(periodLabel)}</h1><p>${mode === "year" ? "Yearly" : "Monthly"} performance report and ranking · Premier Power Solutions</p></div>
+      <div class="head"><h1>🏆 Employee Performance — ${esc(periodLabel)}</h1><p>Performance report and ranking · Premier Power Solutions</p></div>
       <div class="wrap">
         <div class="tiles">
           ${tileH("👥 Employees ranked", ranked.length, "#1d4ed8", "#eff6ff")}
@@ -274,7 +288,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
           ${tileH("🥇 Top performer", best ? `${esc(best.name)} · ${pct(best.overall)}` : "—", "#15803d", "#f0fdf4")}
           ${tileH("✅ Projects completed", `${ranked.reduce((t, r) => t + r.completed, 0)} of ${ranked.reduce((t, r) => t + r.assigned, 0)}`, "#7c3aed", "#f5f3ff")}
         </div>
-        ${ranked.reduce((t, r) => t + r.early, 0) ? `<p class="note">⏱️ ${ranked.reduce((t, r) => t + r.early, 0)} project(s) delivered early · ৳${ranked.reduce((t, r) => t + r.bonus, 0).toLocaleString()} total early-delivery bonus.</p>` : ""}
+        ${compCount ? `<p class="note">💵 ${compCount} project(s) completed this period · ৳${compTotal.toLocaleString()} total completion bonus (paid with the salary).</p>` : ""}
         ${best && curBonus.rank1 > 0 ? `<p class="note">🥇 Top-performer bonus for ${esc(periodLabel)}: ৳${curBonus.rank1.toLocaleString()} to <b>${esc(best.name)}</b> (rank 1).</p>` : ""}
         <h2>🏆 Ranking</h2>
         <table style="table-layout:fixed"><colgroup><col style="width:40px"><col style="width:150px"><col style="width:130px"><col><col style="width:190px"></colgroup><thead><tr><th class="c">Rank</th><th>Employee</th><th>Overall score</th><th>Projects</th><th>Attendance</th></tr></thead><tbody>${rankingRows}</tbody></table>
@@ -284,9 +298,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
     await downloadPdfFromHtml({ html, css: PDF_CSS, onePage: true, filename: `Employee Performance - ${periodLabel.replace(/[^\w\s()–-]/g, "")}.pdf` });
   });
 
-  // Evaluation sheets: one page per employee, to hand to that person (or send to their My Reports page).
-  const periodKey = mode === "year" ? String(year) : month;
-  const snapOf = (r) => makeSnapshot(r, { evaluation: evals[String(r.id)], period: periodLabel, periodKey, mode, of: ranked.length, sentBy: user?.name });
+  const snapOf = (r) => makeSnapshot(r, { evaluation: evals[String(r.id)], period: periodLabel, periodKey, mode: periodType, of: ranked.length, sentBy: user?.name });
   const exportEvalPdf = (only) => makePdf(only ? `Making ${only.name}'s evaluation…` : "Making the evaluation sheets…", async () => {
     const people = (only ? [only] : ranked).filter(r => evals[String(r.id)]);
     if (!people.length) throw new Error("Write the AI evaluation first.");
@@ -294,12 +306,11 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
     await downloadEvalPdf(people.map(snapOf), name);
   });
 
-  // Reports already sent (to show "Sent on …" and to replace instead of duplicating).
   const [sent, setSent] = useState([]);
   const [sending, setSending] = useState("");
   const [sentMsg, setSentMsg] = useState("");
   useEffect(() => { loadReports(apiBase, apiKey).then(setSent).catch(() => {}); }, [apiBase, apiKey]);
-  const sentFor = (r) => sent.find(x => String(x.userId) === String(r.id) && x.periodKey === periodKey && x.mode === mode);
+  const sentFor = (r) => sent.find(x => String(x.userId) === String(r.id) && x.periodKey === periodKey && x.mode === periodType);
   async function sendTo(list) {
     const people = list.filter(r => evals[String(r.id)]);
     if (!people.length) return;
@@ -318,28 +329,26 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
     border: `1px solid ${on ? COLORS.primary : COLORS.border}`, background: on ? COLORS.primaryBg : COLORS.card, color: on ? COLORS.primary : COLORS.text });
   const badge = (g) => <span style={{ display: "inline-block", padding: "2px 8px", borderRadius: 10, fontSize: 12, fontWeight: 700, color: "#fff", background: g.color }}>{g.letter}</span>;
   const medal = (n) => (n === 1 ? "🥇" : n === 2 ? "🥈" : n === 3 ? "🥉" : n);
+  const refHint = { week: "Any day in the week", month: "Any day in the month", quarter: "Any day in the quarter", half: "Any day in the half-year", year: "Any day in the year" }[periodType];
 
   return (
     <div style={{ display: "flex", flexDirection: "column", gap: 16, textAlign: "left" }}>
       <Card>
         <div style={{ display: "flex", gap: 12, alignItems: "flex-end", flexWrap: "wrap" }}>
           <div>
-            <div style={muted}>Report</div>
-            <div style={{ display: "flex", gap: 6, marginTop: 6 }}>
-              <button style={pill(mode === "month")} onClick={() => setMode("month")}>Monthly</button>
-              <button style={pill(mode === "year")} onClick={() => setMode("year")}>Yearly</button>
+            <div style={muted}>Report period</div>
+            <div style={{ display: "flex", gap: 6, marginTop: 6, flexWrap: "wrap" }}>
+              {PERIODS.map(([v, l]) => <button key={v} style={pill(periodType === v)} onClick={() => setPeriodType(v)}>{l}</button>)}
             </div>
           </div>
-          {mode === "month"
-            ? <div><div style={muted}>Month</div><input type="month" value={month} max={thisMonth()} onChange={e => e.target.value && setMonth(e.target.value)} style={{ ...field, marginTop: 6 }} /></div>
-            : <div><div style={muted}>Year</div><select value={year} onChange={e => setYear(Number(e.target.value))} style={{ ...field, marginTop: 6 }}>{years.map(y => <option key={y} value={y}>{y}</option>)}</select></div>}
+          <div><div style={muted}>{refHint}</div><input type="date" value={refDate} max={todayStr()} onChange={e => e.target.value && setRefDate(e.target.value)} style={{ ...field, marginTop: 6 }} /></div>
+          <div style={{ alignSelf: "center" }}><div style={muted}>Showing</div><div style={{ fontWeight: 700, color: COLORS.text, marginTop: 2 }}>{periodLabel}</div></div>
           <div style={{ flex: 1 }} />
           <Btn onClick={writeEvaluations} disabled={!!busy || !ranked.length}>🤖 {Object.keys(evals).length ? "Rewrite" : "Write"} AI evaluation (free)</Btn>
           <Btn onClick={exportPdf} disabled={!ranked.length || !!pdfBusy}>⬇ PDF report</Btn>
         </div>
         <div style={{ ...muted, marginTop: 10 }}>
-          Score = <b>{WEIGHT_ATTENDANCE * 100}% attendance</b> (on-time days; late counts {LATE_DAY_CREDIT * 100}%, absent zero; approved leave not counted) + <b>{WEIGHT_PROJECTS * 100}% project completion</b> (completed ÷ awarded projects assigned, all-time). A project delivered before its Delivery Date earns a <b>৳{curBonus.early} bonus</b> (paid with the salary); the <b>monthly #1</b> earns a <b>৳{curBonus.rank1} bonus</b>. A project delivered <b>after</b> its Delivery Date loses <b>{curBonus.latePenalty} score point{curBonus.latePenalty === 1 ? "" : "s"} per day late</b>. All three are set below, per year.
-          {isPartialYear && <> Attendance covers the months so far this year; project completion is all-time.</>}
+          Score = <b>{WEIGHT_ATTENDANCE * 100}% attendance</b> over the chosen period (on-time days; late counts {LATE_DAY_CREDIT * 100}%, absent zero; approved leave not counted) + <b>{WEIGHT_PROJECTS * 100}% project completion</b> (completed ÷ awarded projects assigned, all-time). Every project completed in the period earns a <b>৳{curBonus.completion} completion bonus</b> (paid with the salary); the <b>#1</b> of the period earns a <b>৳{curBonus.rank1} bonus</b>. A project delivered <b>after</b> its Delivery Date loses <b>{curBonus.latePenalty} score point{curBonus.latePenalty === 1 ? "" : "s"} per day late</b>. All three are set below, per year.
         </div>
       </Card>
 
@@ -347,18 +356,18 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
       {busy && <div style={{ padding: "10px 14px", borderRadius: 10, fontSize: 13, background: COLORS.primaryBg, color: COLORS.primary }}>⏳ {busy}</div>}
       {error && <div style={{ padding: "10px 14px", borderRadius: 10, fontSize: 13, background: COLORS.dangerBg, color: COLORS.danger }}>⚠️ {error}</div>}
 
-      {/* Bonus settings — CEO sets both amounts per year (carried forward until changed). */}
+      {/* Bonus settings — CEO sets the amounts per year (carried forward until changed). */}
       <Card>
         <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
           <h3 style={{ ...h3, margin: 0 }}>🎁 Bonus settings — {bonusYear}</h3>
           <div style={{ flex: 1 }} />
-          {!editingBonus && <Btn variant="ghost" onClick={() => { setBonusDraft({ early: curBonus.early, rank1: curBonus.rank1, latePenalty: curBonus.latePenalty }); setBonusErr(""); setEditingBonus(true); }}>✏️ Edit for {bonusYear}</Btn>}
+          {!editingBonus && <Btn variant="ghost" onClick={() => { setBonusDraft({ completion: curBonus.completion, rank1: curBonus.rank1, latePenalty: curBonus.latePenalty }); setBonusErr(""); setEditingBonus(true); }}>✏️ Edit for {bonusYear}</Btn>}
         </div>
         {editingBonus ? (
           <div style={{ display: "flex", gap: 16, alignItems: "flex-end", flexWrap: "wrap", marginTop: 10 }}>
-            <label style={{ fontSize: 13 }}>⏱️ Early-delivery bonus (per project, ৳)<br />
-              <input type="number" min="0" step="100" value={bonusDraft.early} onChange={e => setBonusDraft(d => ({ ...d, early: e.target.value }))} style={{ ...field, width: 150, marginTop: 4 }} /></label>
-            <label style={{ fontSize: 13 }}>🥇 Rank-1 bonus (monthly #1, ৳)<br />
+            <label style={{ fontSize: 13 }}>💵 Completion bonus (per completed project, ৳)<br />
+              <input type="number" min="0" step="100" value={bonusDraft.completion} onChange={e => setBonusDraft(d => ({ ...d, completion: e.target.value }))} style={{ ...field, width: 200, marginTop: 4 }} /></label>
+            <label style={{ fontSize: 13 }}>🥇 Rank-1 bonus (period #1, ৳)<br />
               <input type="number" min="0" step="100" value={bonusDraft.rank1} onChange={e => setBonusDraft(d => ({ ...d, rank1: e.target.value }))} style={{ ...field, width: 150, marginTop: 4 }} /></label>
             <label style={{ fontSize: 13 }}>🔴 Late-delivery penalty (score pts / day)<br />
               <input type="number" min="0" step="0.5" value={bonusDraft.latePenalty} onChange={e => setBonusDraft(d => ({ ...d, latePenalty: e.target.value }))} style={{ ...field, width: 180, marginTop: 4 }} /></label>
@@ -367,12 +376,12 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
           </div>
         ) : (
           <div style={{ display: "flex", gap: 24, flexWrap: "wrap", marginTop: 8 }}>
-            <div style={{ fontSize: 14, color: COLORS.text }}>⏱️ Early-delivery: <b style={{ color: "#7c3aed" }}>৳{curBonus.early.toLocaleString()}</b> <span style={muted}>per project</span></div>
-            <div style={{ fontSize: 14, color: COLORS.text }}>🥇 Rank-1: <b style={{ color: "#7c3aed" }}>৳{curBonus.rank1.toLocaleString()}</b> <span style={muted}>to each month's #1</span></div>
+            <div style={{ fontSize: 14, color: COLORS.text }}>💵 Completion: <b style={{ color: "#7c3aed" }}>৳{curBonus.completion.toLocaleString()}</b> <span style={muted}>per completed project</span></div>
+            <div style={{ fontSize: 14, color: COLORS.text }}>🥇 Rank-1: <b style={{ color: "#7c3aed" }}>৳{curBonus.rank1.toLocaleString()}</b> <span style={muted}>to the period's #1</span></div>
             <div style={{ fontSize: 14, color: COLORS.text }}>🔴 Late penalty: <b style={{ color: "#b91c1c" }}>−{curBonus.latePenalty}</b> <span style={muted}>score pt per day late</span></div>
           </div>
         )}
-        <div style={{ ...muted, marginTop: 10, lineHeight: 1.6 }}>Each amount applies to the year it is set and carries over to the following years until you change it. The <b>early-delivery bonus</b> is paid once a project is completed. The <b>rank-1 bonus</b> is added to the top performer's monthly salary. The <b>late penalty</b> does not reduce pay. It only lowers the employee's performance score and ranking.</div>
+        <div style={{ ...muted, marginTop: 10, lineHeight: 1.6 }}>Each amount applies to the year it is set and carries over to the following years until you change it. The <b>completion bonus</b> is paid for every project an employee completes, added to their salary. The <b>rank-1 bonus</b> is added to the top performer's salary. The <b>late penalty</b> does not reduce pay. It only lowers the employee's performance score and ranking.</div>
         {bonusErr && <div style={{ padding: "8px 12px", borderRadius: 8, fontSize: 13, background: COLORS.dangerBg, color: COLORS.danger, marginTop: 8 }}>⚠️ {bonusErr}</div>}
       </Card>
 
@@ -401,7 +410,7 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
                 <Chip icon="📋" n={r.assigned} label="awarded" color="#374151" bg="#f3f4f6" />
                 <Chip icon="✅" n={r.completed} label="completed" color="#15803d" bg="#dcfce7" />
                 {r.open > 0 && <Chip icon="⏳" n={r.open} label="open" color="#1d4ed8" bg="#dbeafe" />}
-                {r.early > 0 && <Chip icon="⏱️" n={r.early} label={`early · ৳${r.bonus.toLocaleString()}`} color="#7c3aed" bg="#ede9fe" />}
+                {r.completionCount > 0 && <Chip icon="💵" n={r.completionCount} label={`bonus · ৳${r.completionBonus.toLocaleString()}`} color="#7c3aed" bg="#ede9fe" />}
                 {r.late > 0 && <Chip icon="🔴" n={r.late} label={`late · −${round1(r.penalty)} pt`} color="#b91c1c" bg="#fee2e2" />}
               </div>,
               <div><div style={{ ...muted, marginBottom: 4 }}>Score <b style={{ color: COLORS.text }}>{pct(r.attendanceScore)}</b></div>
@@ -412,13 +421,13 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
               </div>];
           })} />
         <div style={{ ...muted, marginTop: 10 }}>
-          <b>Projects (all-time):</b> 📋 awarded & assigned · ✅ completed · ⏳ still open · ⏱️ delivered early (৳{curBonus.early} bonus each).
-          &nbsp; <b>Attendance:</b> working days ✅ on time · ⏰ late · ❌ absent · 🌴 approved leave.
+          <b>Projects:</b> 📋 awarded &amp; assigned (all-time) · ✅ completed · ⏳ still open · 💵 completed this period (৳{curBonus.completion} bonus each) · 🔴 late penalty.
+          &nbsp; <b>Attendance ({periodLabel}):</b> ✅ on time · ⏰ late · ❌ absent · 🌴 approved leave.
         </div>
         {unranked.length > 0 && <div style={{ ...muted, marginTop: 10 }}>Not ranked (no awarded projects and no attendance in this period): {unranked.map(r => r.name).join(", ")}.</div>}
       </Card>
 
-      {mode === "year" && ranked.length > 0 && (
+      {multi && ranked.length > 0 && (
         <Card>
           <h3 style={h3}>📈 Month by month — overall score</h3>
           <DataTable COLORS={COLORS} minWidth={760} rightCols={report.months.map((_, i) => i + 1)}
@@ -454,25 +463,24 @@ export default function EmployeePerformanceAgent({ user, users = [], tasks = [],
         </Card>
       )}
 
-      {ranked.some(r => r.early > 0) && (() => {
-        const withBonus = ranked.filter(r => r.early > 0);
-        const totalBonus = withBonus.reduce((s, r) => s + r.bonus, 0);
+      {ranked.some(r => r.completionCount > 0) && (() => {
+        const withBonus = ranked.filter(r => r.completionCount > 0);
+        const totalBonus = withBonus.reduce((s, r) => s + r.completionBonus, 0);
         return (
           <Card>
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-              <h3 style={{ ...h3, margin: 0 }}>🎁 Early-delivery bonuses</h3>
+              <h3 style={{ ...h3, margin: 0 }}>💵 Completion bonuses — {periodLabel}</h3>
               <div style={{ flex: 1 }} />
               <Btn variant="ghost" onClick={() => setShowList(v => !v)}>{showList ? "Hide" : "Show"}</Btn>
             </div>
-            <div style={{ ...muted, marginTop: 4 }}>A project delivered before its Delivery Date earns the employee the early-delivery bonus. Total here: <b style={{ color: COLORS.text }}>৳{totalBonus.toLocaleString()}</b>. The bonus is paid with the salary (Salary &amp; Expense Report → the month it was delivered).</div>
+            <div style={{ ...muted, marginTop: 4 }}>Every project completed in this period earns the employee the completion bonus. Total here: <b style={{ color: COLORS.text }}>৳{totalBonus.toLocaleString()}</b>. It is paid with the salary (Salary &amp; Expense Report → the month it was completed).</div>
             {showList && (
               <div style={{ marginTop: 14 }}>
-                <DataTable COLORS={COLORS} minWidth={780} empty="No early deliveries."
-                  headers={["Employee", "Tender ID", "Project", "Delivery date", "Delivered", "Bonus"]}
-                  rows={withBonus.flatMap(r => r.earlyList.map(x => [
-                    <b>{r.name}</b>, x.id, <div style={{ maxWidth: 320 }}>{x.title}</div>,
-                    <span style={{ whiteSpace: "nowrap" }}>{x.due || "—"}</span>,
-                    <span style={{ whiteSpace: "nowrap", color: COLORS.success, fontWeight: 600 }}>{x.delivered || "—"}</span>,
+                <DataTable COLORS={COLORS} minWidth={720} empty="No projects completed in this period."
+                  headers={["Employee", "Tender ID", "Project", "Completed", "Bonus"]}
+                  rows={withBonus.flatMap(r => r.completionList.map(x => [
+                    <b>{r.name}</b>, x.id, <div style={{ maxWidth: 360 }}>{x.title}</div>,
+                    <span style={{ whiteSpace: "nowrap", color: COLORS.success, fontWeight: 600 }}>{x.completed || "—"}</span>,
                     <b style={{ color: "#7c3aed", whiteSpace: "nowrap" }}>৳{(x.amount || 0).toLocaleString()}</b>,
                   ]))} />
               </div>

@@ -25,7 +25,7 @@ export const tenderChips = (r) => [
   chipH("📋", r.assigned, "awarded", "#374151", "#f3f4f6"),
   chipH("✅", r.completed, "completed", "#15803d", "#dcfce7"),
   r.open ? chipH("⏳", r.open, "open", "#1d4ed8", "#dbeafe") : "",
-  r.early ? chipH("⏱️", r.early, `early · ৳${(r.bonus || 0).toLocaleString()}`, "#7c3aed", "#ede9fe") : "",
+  r.completionCount ? chipH("💵", r.completionCount, `bonus · ৳${(r.completionBonus || 0).toLocaleString()}`, "#7c3aed", "#ede9fe") : "",
   r.late ? chipH("🔴", r.late, `late · −${Math.round((r.penalty || 0) * 10) / 10} pt`, "#b91c1c", "#fee2e2") : "",
 ].join("");
 export const dayChips = (r) => [
@@ -103,7 +103,7 @@ export async function downloadEvalPdf(snaps, filename) {
 // Snapshot of one ranked employee + evaluation, for downloading or sending.
 export function makeSnapshot(r, { evaluation, period, periodKey, mode, of, sentBy }) {
   const pick = ["name", "designation", "rank", "overall", "projectScore", "attendanceScore", "assigned", "completed",
-    "open", "early", "bonus", "late", "lateDays", "penalty", "daysOnTime", "daysLate", "daysAbsent", "daysLeave"];
+    "open", "completionCount", "completionBonus", "late", "lateDays", "penalty", "daysOnTime", "daysLate", "daysAbsent", "daysLeave"];
   const s = { userId: String(r.id), period, periodKey, mode, of, evaluation, sentBy: sentBy || "", sentAt: new Date().toISOString() };
   for (const k of pick) s[k] = r[k] ?? null;
   return s;
@@ -115,7 +115,7 @@ const url = (apiBase, apiKey, q) => `${apiBase}?${q}&apikey=${encodeURIComponent
 
 // \u2500\u2500 Bonus amounts, set by the CEO and kept per year (so e.g. 2026 = \u09f31000, 2027 = \u09f32000). \u2500\u2500
 // Stored in the companies table: entity_type = "perf_bonus", note = {"2026":{"early":500,"rank1":1000}, ...}.
-export const DEFAULT_BONUS = { early: 500, rank1: 1000, latePenalty: 1 };   // used until the CEO sets a year (latePenalty = score points lost per day late)
+export const DEFAULT_BONUS = { completion: 1000, rank1: 1000, latePenalty: 1 };   // used until the CEO sets a year (completion = ৳ per completed project; latePenalty = score points lost per day late)
 // The amounts for a given year: the most recent year the CEO set that is \u2264 the year (carried forward), else defaults.
 export function bonusFor(cfg, year) {
   const years = Object.keys(cfg || {}).filter(y => /^\d{4}$/.test(y)).map(Number).sort((a, b) => a - b);
@@ -124,7 +124,7 @@ export function bonusFor(cfg, year) {
   if (pick == null && years.length) pick = years[0];
   const v = (pick != null ? cfg[String(pick)] : {}) || {};
   return {
-    early: Number(v.early) >= 0 ? Number(v.early) : DEFAULT_BONUS.early,
+    completion: Number(v.completion) >= 0 ? Number(v.completion) : DEFAULT_BONUS.completion,
     rank1: Number(v.rank1) >= 0 ? Number(v.rank1) : DEFAULT_BONUS.rank1,
     latePenalty: Number(v.latePenalty) >= 0 ? Number(v.latePenalty) : DEFAULT_BONUS.latePenalty,
   };

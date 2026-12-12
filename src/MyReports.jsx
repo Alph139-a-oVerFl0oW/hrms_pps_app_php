@@ -59,7 +59,7 @@ export default function MyReports({ user, apiBase, apiKey, ui }) {
                 <div style={muted}>📋 Projects · completion <b style={{ color: COLORS.text }}>{pct(s.projectScore)}</b></div>
                 {chip(`📋 ${s.assigned} awarded`, "#374151", "#f3f4f6")}{chip(`✅ ${s.completed} completed`, "#15803d", "#dcfce7")}
                 {s.open > 0 && chip(`⏳ ${s.open} open`, "#1d4ed8", "#dbeafe")}
-                {s.early > 0 && chip(`⏱️ ${s.early} early · ৳${(s.bonus || 0).toLocaleString()}`, "#7c3aed", "#ede9fe")}
+                {s.completionCount > 0 && chip(`💵 ${s.completionCount} completed · ৳${(s.completionBonus || 0).toLocaleString()} bonus`, "#7c3aed", "#ede9fe")}
               </div>
               <div style={{ flex: "1 1 240px" }}>
                 <div style={muted}>🕘 Attendance · score <b style={{ color: COLORS.text }}>{pct(s.attendanceScore)}</b></div>
