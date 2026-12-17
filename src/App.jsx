@@ -356,6 +356,24 @@ async function stampProjectMonth(taskId, kind) {
   } catch (e) { console.warn("Could not save the project month for Profit & Loss:", e); }
 }
 
+// ── Payroll edit access ──
+// Managers need the CEO's permission to edit Payroll. A grant is stored with an expiry 24h ahead and is
+// checked against the clock, so access closes automatically one day after it is given (no cron needed).
+const PAYROLL_ACCESS_MS = 24 * 60 * 60 * 1000;
+async function loadPayrollAccess() {
+  try {
+    const rows = await db.get("companies", "entity_type=eq.payroll_edit_access");
+    const row = rows[0];
+    let data = {}; try { data = JSON.parse(row?.note || "{}") || {}; } catch (e) { data = {}; }
+    return { rowId: row?.id || null, grants: data.grants || {}, requests: data.requests || [] };
+  } catch (e) { return { rowId: null, grants: {}, requests: [] }; }
+}
+async function savePayrollAccess(rowId, grants, requests) {
+  const note = JSON.stringify({ grants, requests });
+  if (rowId) await db.update("companies", rowId, { note });
+  else await db.insert("companies", { id: Math.floor(Math.random() * 2000000000), entity_type: "payroll_edit_access", company_name: "Payroll edit access", note, created_at: new Date().toISOString() });
+}
+
 
 // Save office config (shifts, weekends, holidays) to DB as a special companies record
 // Fixed, well-known ID for the singleton office_config row in `companies`.
@@ -1003,7 +1021,7 @@ export default function App() {
       setSiteVisits(siteVisitRows || []);
       // Salary generation status — stored in companies table as entity_type="salary_status"
       const allCo = co || [];
-      setCompanies(allCo.filter(c => !["__config__","salary_status","bid_calc","exec_cost","acc_account","att_approval","pnl_rates","perf_report","lunch_edit_approval"].includes(c.entity_type)));
+      setCompanies(allCo.filter(c => !["__config__","salary_status","bid_calc","exec_cost","acc_account","att_approval","pnl_rates","perf_report","lunch_edit_approval","payroll_edit_access"].includes(c.entity_type)));
       const genMap = {};
       allCo.filter(c => c.entity_type === "salary_status").forEach(c => {
         const month = c.company_name; // e.g. "2026-06"
@@ -6866,6 +6884,46 @@ function PaySalaryBtn({ userId, userName, amount, month, reload }) {
 function PayrollTab({ user, users, payroll, reload, leaves, attendance, officeConfig = {}, salaryGenStatus, setSalaryGenStatus, bgStatus = [], manualOverrides, setManualOverrides, advanceRequests = [], addNotif }) {
   const isManager = isManagerOrCEO(user.role);
   const isCEOUser = user.role === ROLES.CEO;
+  const payAdmin = isCEOUser || user.role === "admin";   // can edit Payroll without asking, and approves others
+
+  // Payroll edit access (managers must ask the CEO; a grant lasts 24h then auto-expires).
+  const [payAccess, setPayAccess] = useState({ rowId: null, grants: {}, requests: [] });
+  const loadAccess = async () => { try { setPayAccess(await loadPayrollAccess()); } catch (e) {} };
+  useEffect(() => { loadAccess(); }, []);
+  const nowMs = Date.now();
+  const myGrantExp = Number(payAccess.grants[String(user.id)] || 0);
+  const canEditPay = payAdmin || myGrantExp > nowMs;
+  const myReqPending = payAccess.requests.some(r => String(r.userId) === String(user.id));
+  const fmtWhen = (ms) => new Date(ms).toLocaleString("en-GB", { day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+
+  async function requestPayEdit() {
+    if (myReqPending) { window.alert("Your request to edit Payroll is already waiting for the CEO's approval."); return; }
+    window.alert("Editing Payroll needs the CEO's permission.\n\nYour request has been sent to the CEO. Once the CEO approves, you can edit Payroll for 24 hours.");
+    const requests = [...payAccess.requests.filter(r => String(r.userId) !== String(user.id)), { userId: Number(user.id), name: user.name, at: new Date().toISOString() }];
+    try {
+      await savePayrollAccess(payAccess.rowId, payAccess.grants, requests);
+      const ceos = (users || []).filter(u => isCEO(u.role));
+      await Promise.all(ceos.map(c => addNotif && addNotif(c.id, `${user.name} is requesting permission to edit Payroll.`)));
+    } catch (e) {}
+    loadAccess();
+  }
+  async function grantPayEdit(req) {
+    const grants = { ...payAccess.grants, [String(req.userId)]: Date.now() + PAYROLL_ACCESS_MS };
+    const requests = payAccess.requests.filter(r => String(r.userId) !== String(req.userId));
+    try { await savePayrollAccess(payAccess.rowId, grants, requests); if (addNotif) await addNotif(req.userId, "The CEO approved your request. You can edit Payroll for the next 24 hours."); } catch (e) {}
+    loadAccess();
+  }
+  async function denyPayEdit(req) {
+    const requests = payAccess.requests.filter(r => String(r.userId) !== String(req.userId));
+    try { await savePayrollAccess(payAccess.rowId, payAccess.grants, requests); if (addNotif) await addNotif(req.userId, "The CEO declined your request to edit Payroll."); } catch (e) {}
+    loadAccess();
+  }
+  async function revokePayEdit(uid) {
+    const grants = { ...payAccess.grants }; delete grants[String(uid)];
+    try { await savePayrollAccess(payAccess.rowId, grants, payAccess.requests); } catch (e) {}
+    loadAccess();
+  }
+  const activeGrants = Object.entries(payAccess.grants).filter(([, exp]) => Number(exp) > nowMs);
 
   // ── Advance Salary Request ──────────────────────────────────────────────
   // Employees request an advance; it always routes to the CEO only. CEO sets
@@ -7221,6 +7279,44 @@ function PayrollTab({ user, users, payroll, reload, leaves, attendance, officeCo
         </div>
       </div>
 
+      {/* Payroll edit-access: CEO approval panel + manager status */}
+      {payAdmin && payAccess.requests.length > 0 && (
+        <div style={{ border:`1px solid ${COLORS.warning}`, background:COLORS.warning+"18", borderRadius:12, padding:"12px 16px", marginBottom:14 }}>
+          <div style={{ fontWeight:700, color:COLORS.text, marginBottom:8 }}>🔔 Payroll edit requests</div>
+          {payAccess.requests.map(req => (
+            <div key={req.userId} style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap", padding:"6px 0", borderTop:`1px solid ${COLORS.border}` }}>
+              <span style={{ flex:1, minWidth:180, fontSize:13, color:COLORS.text }}><b>{req.name}</b> is requesting permission to edit Payroll.</span>
+              <button onClick={()=>grantPayEdit(req)} style={{ padding:"6px 14px", borderRadius:8, border:"none", cursor:"pointer", fontFamily:"inherit", fontSize:12, fontWeight:700, background:"#16a34a", color:"#fff" }}>✅ Grant 24h access</button>
+              <button onClick={()=>denyPayEdit(req)} style={{ padding:"6px 14px", borderRadius:8, border:`1px solid ${COLORS.border}`, cursor:"pointer", fontFamily:"inherit", fontSize:12, fontWeight:600, background:COLORS.card, color:COLORS.danger }}>Deny</button>
+            </div>
+          ))}
+        </div>
+      )}
+      {payAdmin && activeGrants.length > 0 && (
+        <div style={{ border:`1px solid ${COLORS.border}`, background:COLORS.card, borderRadius:12, padding:"10px 16px", marginBottom:14 }}>
+          <div style={{ fontWeight:700, color:COLORS.text, marginBottom:6, fontSize:13 }}>🟢 Active edit access</div>
+          {activeGrants.map(([uid, exp]) => {
+            const nm = (users||[]).find(u=>String(u.id)===String(uid))?.name || `User ${uid}`;
+            return (
+              <div key={uid} style={{ display:"flex", alignItems:"center", gap:10, flexWrap:"wrap", padding:"4px 0", fontSize:12.5, color:COLORS.textMuted }}>
+                <span style={{ flex:1, minWidth:160 }}><b style={{ color:COLORS.text }}>{nm}</b> — can edit until {fmtWhen(Number(exp))}</span>
+                <button onClick={()=>revokePayEdit(uid)} style={{ padding:"4px 10px", borderRadius:7, border:`1px solid ${COLORS.border}`, cursor:"pointer", fontFamily:"inherit", fontSize:11, background:"transparent", color:COLORS.danger }}>Revoke</button>
+              </div>
+            );
+          })}
+        </div>
+      )}
+      {isManager && !payAdmin && (
+        <div style={{ borderRadius:12, padding:"10px 16px", marginBottom:14, fontSize:13, fontWeight:600,
+          ...(canEditPay ? { background:"#dcfce7", color:"#15803d" } : myReqPending ? { background:"#fef3c7", color:"#b45309" } : { background:COLORS.card, color:COLORS.textMuted, border:`1px solid ${COLORS.border}` }) }}>
+          {canEditPay
+            ? `✅ You can edit Payroll until ${fmtWhen(myGrantExp)}. Access closes automatically after that.`
+            : myReqPending
+              ? "⏳ Your request to edit Payroll is waiting for the CEO's approval."
+              : "🔒 Editing Payroll needs the CEO's permission. Click 🔒 Edit on an employee to send a request."}
+        </div>
+      )}
+
       {isManager && (
         <div style={{ display:"flex", gap:10, marginBottom:16, flexWrap:"wrap", alignItems:"center", justifyContent:"space-between" }}>
           {/* Print buttons — left side */}
@@ -7352,7 +7448,7 @@ function PayrollTab({ user, users, payroll, reload, leaves, attendance, officeCo
                           <button onClick={()=>setEditId(null)} style={{ padding:"5px 14px", borderRadius:7, border:"none", cursor:"pointer", fontFamily:"'Inter','DM Sans',sans-serif", fontSize:12, fontWeight:400, background:"transparent", color:"#7a7a8a", whiteSpace:"nowrap" }}>Cancel</button>
                         </div>
                       : <div style={{ display:"flex", gap:0, background:COLORS.card, borderRadius:10, padding:4, border:`1px solid ${COLORS.border}`, alignItems:"center" }}>
-                          <button onClick={()=>{setEditId(p.user_id);setForm({salary:p.salary,bonus:p.bonus});setExpandedIds(prev=>new Set(prev).add(p.user_id));}} style={{ padding:"5px 14px", borderRadius:7, border:"none", cursor:"pointer", fontFamily:"'Inter','DM Sans',sans-serif", fontSize:12, fontWeight:400, background:"transparent", color:"#7a7a8a", whiteSpace:"nowrap" }}>✏️ Edit</button>
+                          <button onClick={()=>{ if(!canEditPay){ requestPayEdit(); return; } setEditId(p.user_id);setForm({salary:p.salary,bonus:p.bonus});setExpandedIds(prev=>new Set(prev).add(p.user_id)); }} title={canEditPay ? "Edit salary & bonus" : "Editing Payroll needs the CEO's permission"} style={{ padding:"5px 14px", borderRadius:7, border:"none", cursor:"pointer", fontFamily:"'Inter','DM Sans',sans-serif", fontSize:12, fontWeight:400, background:"transparent", color:"#7a7a8a", whiteSpace:"nowrap" }}>{canEditPay ? "✏️ Edit" : "🔒 Edit"}</button>
                           <span style={{ color:COLORS.border, fontSize:14, userSelect:"none" }}>|</span>
                           <button onClick={()=>printSlip([p])} style={{ padding:"5px 14px", borderRadius:7, border:"none", cursor:"pointer", fontFamily:"'Inter','DM Sans',sans-serif", fontSize:12, fontWeight:700, background:COLORS.primary, color:"#111111", whiteSpace:"nowrap" }}>🖨️ Slip</button>
                         </div>
