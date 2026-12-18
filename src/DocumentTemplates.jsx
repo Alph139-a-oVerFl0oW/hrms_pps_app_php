@@ -1,4 +1,4 @@
-import { useState, useMemo, useEffect } from "react";
+import { useState, useMemo, useEffect, useRef } from "react";
 
 // Documents — generate the three procurement templates (Bill / payment-request letter, Commercial Invoice,
 // Warranty-Guarantee & Quality Assurance Certificate) on the PPS letterhead. Fields are editable and can be
@@ -290,6 +290,7 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
     .replace(/[\u2190-\u21FF\u2794-\u27BF\u2B00-\u2BFF\u2063\u200B\u00A0\t\r\n]/g, " ")  // arrows / tab-glyphs / zero-width
     .replace(/\s+/g, " ").trim();
   const [compOpen, setCompOpen] = useState(false);
+  const compInputRef = useRef(null);
   const companyNames = useMemo(() => Array.from(new Set((companies || []).map(c => cleanName(c.company_name)).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [companies]);
   const compByName = useMemo(() => { const m = {}; for (const c of companies || []) { const n = cleanName(c.company_name); if (n) m[n.toLowerCase()] = c; } return m; }, [companies]);
   const compMatches = useMemo(() => { const q = String(f.peCompany || "").trim().toLowerCase(); return companyNames.filter(n => !q || n.toLowerCase().includes(q)).slice(0, 100); }, [companyNames, f.peCompany]);
@@ -404,7 +405,9 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
             <Row>
               <div style={{ position: "relative" }}>
                 <label style={label}>Client / company</label>
-                <input value={f.peCompany} onChange={e => { pickCompany(e.target.value); setCompOpen(true); }} onFocus={() => setCompOpen(true)} placeholder="Pick from the Database, or type a new company" style={field} autoComplete="off" />
+                <input ref={compInputRef} value={f.peCompany} onChange={e => { pickCompany(e.target.value); setCompOpen(true); }} onFocus={() => setCompOpen(true)}
+                  onKeyDown={e => { if (e.key === "Enter") { e.preventDefault(); setCompOpen(false); } }}
+                  placeholder="Pick from the Database, or type a new company" style={field} autoComplete="off" />
                 {compOpen && (() => {
                   const typedQ = String(f.peCompany || "").trim();
                   const exact = typedQ && companyNames.some(n => n.toLowerCase() === typedQ.toLowerCase());
@@ -412,10 +415,10 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
                   return <>
                     <div onMouseDown={() => setCompOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
                     <div style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, boxShadow: "0 12px 30px rgba(0,0,0,.2)", maxHeight: 320, overflowY: "auto" }}>
-                      <div onMouseDown={e => { e.preventDefault(); if (showNewOpt) { pickCompany(typedQ); setCompOpen(false); } }}
-                        title={showNewOpt ? "" : "Type the company name in the field above"}
-                        style={{ position: "sticky", top: 0, zIndex: 2, padding: "11px 12px", cursor: showNewOpt ? "pointer" : "default", fontSize: 13, fontWeight: 700, color: COLORS.primary || "#15803d", background: COLORS.primaryBg || "#f0fdf4", borderBottom: `1px solid ${COLORS.border}` }}>
-                        {showNewOpt ? `＋ Use “${typedQ}” as a new company` : "✎ New company? Just type the name in the box above"}
+                      <div onMouseDown={e => { e.preventDefault(); if (showNewOpt) { pickCompany(typedQ); setCompOpen(false); } else { compInputRef.current && compInputRef.current.focus(); } }}
+                        title={showNewOpt ? "Use this typed name as the client" : "Type the new company name in the box above"}
+                        style={{ position: "sticky", top: 0, zIndex: 2, padding: "11px 12px", cursor: "pointer", fontSize: 13, fontWeight: 700, color: COLORS.primary || "#15803d", background: COLORS.primaryBg || "#f0fdf4", borderBottom: `1px solid ${COLORS.border}` }}>
+                        {showNewOpt ? `＋ Use “${typedQ}” as a new company` : "✎ New company? Type the name in the box above, then press Enter"}
                       </div>
                       {compMatches.map((n, i) => (
                         <div key={i} onMouseDown={e => { e.preventDefault(); pickCompany(n); setCompOpen(false); }}
