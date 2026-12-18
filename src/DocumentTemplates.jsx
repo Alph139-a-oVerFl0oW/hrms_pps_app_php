@@ -287,10 +287,12 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
   const cleanName = (s) => String(s || "")
     .replace(/<[^>]*>/g, " ")                                   // strip HTML tags
     .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
-    .replace(/[\u2192\u21E5\u21B5\u2063\u200B\u00A0]/g, " ")    // arrows / tab-glyphs / zero-width
+    .replace(/[\u2190-\u21FF\u2794-\u27BF\u2B00-\u2BFF\u2063\u200B\u00A0\t\r\n]/g, " ")  // arrows / tab-glyphs / zero-width
     .replace(/\s+/g, " ").trim();
+  const [compOpen, setCompOpen] = useState(false);
   const companyNames = useMemo(() => Array.from(new Set((companies || []).map(c => cleanName(c.company_name)).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [companies]);
   const compByName = useMemo(() => { const m = {}; for (const c of companies || []) { const n = cleanName(c.company_name); if (n) m[n.toLowerCase()] = c; } return m; }, [companies]);
+  const compMatches = useMemo(() => { const q = String(f.peCompany || "").trim().toLowerCase(); return companyNames.filter(n => !q || n.toLowerCase().includes(q)).slice(0, 100); }, [companyNames, f.peCompany]);
   function pickCompany(name) {
     setF(p => { const mt = compByName[String(name).trim().toLowerCase()]; return { ...p, peCompany: name, ...(mt ? { peAddress: cleanName(mt.address) || cleanName(mt.country) || p.peAddress } : {}) }; });
   }
@@ -400,10 +402,20 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
 
             <Input k="pe1" lab="Addressee (designation)" ph="The General Manager (Administration)" />
             <Row>
-              <div>
+              <div style={{ position: "relative" }}>
                 <label style={label}>Client / company</label>
-                <input list="pps-company-list" value={f.peCompany} onChange={e => pickCompany(e.target.value)} placeholder="Pick from the Database, or type a new company" style={field} />
-                <datalist id="pps-company-list">{companyNames.map((n, i) => <option key={i} value={n} />)}</datalist>
+                <input value={f.peCompany} onChange={e => { pickCompany(e.target.value); setCompOpen(true); }} onFocus={() => setCompOpen(true)} placeholder="Pick from the Database, or type a new company" style={field} autoComplete="off" />
+                {compOpen && compMatches.length > 0 && <>
+                  <div onMouseDown={() => setCompOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
+                  <div style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, boxShadow: "0 12px 30px rgba(0,0,0,.2)", maxHeight: 300, overflowY: "auto" }}>
+                    {compMatches.map((n, i) => (
+                      <div key={i} onMouseDown={e => { e.preventDefault(); pickCompany(n); setCompOpen(false); }}
+                        style={{ padding: "9px 12px", cursor: "pointer", fontSize: 13, color: COLORS.text, borderTop: i ? `1px solid ${COLORS.border}` : "none" }}
+                        onMouseEnter={e => e.currentTarget.style.background = COLORS.primaryBg || "#f0fdf4"}
+                        onMouseLeave={e => e.currentTarget.style.background = "transparent"}>{n}</div>
+                    ))}
+                  </div>
+                </>}
                 <div style={{ ...muted, marginTop: 4 }}>Choose one of your {companyNames.length} saved companies, or just type a new name.</div>
               </div>
               <Input k="peAddress" lab="Client address" ph="Nalka, Sirajganj" />
