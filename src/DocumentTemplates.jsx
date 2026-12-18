@@ -412,18 +412,18 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
                   return <>
                     <div onMouseDown={() => setCompOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
                     <div style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, boxShadow: "0 12px 30px rgba(0,0,0,.2)", maxHeight: 320, overflowY: "auto" }}>
+                      <div onMouseDown={e => { e.preventDefault(); if (showNewOpt) { pickCompany(typedQ); setCompOpen(false); } }}
+                        title={showNewOpt ? "" : "Type the company name in the field above"}
+                        style={{ position: "sticky", top: 0, zIndex: 2, padding: "11px 12px", cursor: showNewOpt ? "pointer" : "default", fontSize: 13, fontWeight: 700, color: COLORS.primary || "#15803d", background: COLORS.primaryBg || "#f0fdf4", borderBottom: `1px solid ${COLORS.border}` }}>
+                        {showNewOpt ? `＋ Use “${typedQ}” as a new company` : "✎ New company? Just type the name in the box above"}
+                      </div>
                       {compMatches.map((n, i) => (
                         <div key={i} onMouseDown={e => { e.preventDefault(); pickCompany(n); setCompOpen(false); }}
-                          style={{ padding: "9px 12px", cursor: "pointer", fontSize: 13, color: COLORS.text, borderTop: i ? `1px solid ${COLORS.border}` : "none" }}
+                          style={{ padding: "9px 12px", cursor: "pointer", fontSize: 13, color: COLORS.text, borderTop: `1px solid ${COLORS.border}` }}
                           onMouseEnter={e => e.currentTarget.style.background = COLORS.primaryBg || "#f0fdf4"}
                           onMouseLeave={e => e.currentTarget.style.background = "transparent"}>{n}</div>
                       ))}
-                      {compMatches.length === 0 && <div style={{ padding: "9px 12px", fontSize: 12, color: COLORS.textMuted }}>No saved company matches “{typedQ}”.</div>}
-                      <div onMouseDown={e => { e.preventDefault(); if (showNewOpt) { pickCompany(typedQ); setCompOpen(false); } }}
-                        title={showNewOpt ? "" : "Type the company name in the field above"}
-                        style={{ position: "sticky", bottom: 0, padding: "11px 12px", cursor: showNewOpt ? "pointer" : "default", fontSize: 13, fontWeight: 700, color: COLORS.primary || "#15803d", background: COLORS.primaryBg || "#f0fdf4", borderTop: `1px solid ${COLORS.border}` }}>
-                        {showNewOpt ? `＋ Use “${typedQ}” as a new company` : "＋ New company — just type the name above"}
-                      </div>
+                      {compMatches.length === 0 && <div style={{ padding: "9px 12px", fontSize: 12, color: COLORS.textMuted }}>No saved company matches “{typedQ}”. Use the green option above.</div>}
                     </div>
                   </>;
                 })()}
