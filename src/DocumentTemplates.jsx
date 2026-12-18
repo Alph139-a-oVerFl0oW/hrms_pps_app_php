@@ -283,10 +283,16 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
   const delItem = (i) => setF(p => ({ ...p, items: p.items.filter((_, j) => j !== i) }));
 
   // Company directory (from the Database page): used as suggestions for the Client / company field.
-  const companyNames = useMemo(() => Array.from(new Set((companies || []).map(c => c.company_name).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [companies]);
-  const compByName = useMemo(() => { const m = {}; for (const c of companies || []) if (c.company_name) m[String(c.company_name).trim().toLowerCase()] = c; return m; }, [companies]);
+  // Names were sometimes imported with HTML tags / stray characters, so clean them for display.
+  const cleanName = (s) => String(s || "")
+    .replace(/<[^>]*>/g, " ")                                   // strip HTML tags
+    .replace(/&nbsp;/gi, " ").replace(/&amp;/gi, "&")
+    .replace(/[\u2192\u21E5\u21B5\u2063\u200B\u00A0]/g, " ")    // arrows / tab-glyphs / zero-width
+    .replace(/\s+/g, " ").trim();
+  const companyNames = useMemo(() => Array.from(new Set((companies || []).map(c => cleanName(c.company_name)).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [companies]);
+  const compByName = useMemo(() => { const m = {}; for (const c of companies || []) { const n = cleanName(c.company_name); if (n) m[n.toLowerCase()] = c; } return m; }, [companies]);
   function pickCompany(name) {
-    setF(p => { const mt = compByName[String(name).trim().toLowerCase()]; return { ...p, peCompany: name, ...(mt ? { peAddress: mt.address || mt.country || p.peAddress } : {}) }; });
+    setF(p => { const mt = compByName[String(name).trim().toLowerCase()]; return { ...p, peCompany: name, ...(mt ? { peAddress: cleanName(mt.address) || cleanName(mt.country) || p.peAddress } : {}) }; });
   }
 
   const th = { padding: "8px 10px", fontWeight: 600 };
