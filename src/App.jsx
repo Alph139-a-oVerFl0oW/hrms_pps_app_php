@@ -1021,7 +1021,7 @@ export default function App() {
       setSiteVisits(siteVisitRows || []);
       // Salary generation status — stored in companies table as entity_type="salary_status"
       const allCo = co || [];
-      setCompanies(allCo.filter(c => !["__config__","salary_status","bid_calc","exec_cost","acc_account","att_approval","pnl_rates","perf_report","lunch_edit_approval","payroll_edit_access"].includes(c.entity_type)));
+      setCompanies(allCo.filter(c => !["__config__","salary_status","bid_calc","exec_cost","acc_account","att_approval","pnl_rates","perf_report","lunch_edit_approval","payroll_edit_access","doc_record"].includes(c.entity_type)));
       const genMap = {};
       allCo.filter(c => c.entity_type === "salary_status").forEach(c => {
         const month = c.company_name; // e.g. "2026-06"
@@ -1507,7 +1507,11 @@ export default function App() {
         {activeTab === "admin" && <AdminTab user={currentUser} users={users} reload={loadAll} officeConfig={officeConfig} manualOverrides={manualOverrides} setManualOverrides={setManualOverrides} />}
         {activeTab === "myreports" && !isCEO(currentUser.role) && <MyReports user={currentUser} apiBase={API_BASE} apiKey={API_KEY} ui={{ Card, Btn, COLORS }} />}
         {activeTab === "taxreceipts" && <TaxReceipts user={currentUser} users={users} tasks={tasks} apiBase={API_BASE} apiKey={API_KEY} ui={{ Card, Btn, COLORS }} />}
-        {activeTab === "documents" && <DocumentTemplates user={currentUser} users={users} tasks={tasks} ui={{ Card, Btn, COLORS }} />}
+        {activeTab === "documents" && <DocumentTemplates user={currentUser} users={users} tasks={tasks} ui={{ Card, Btn, COLORS }} store={{
+          list: async () => (await db.get("companies", "entity_type=eq.doc_record")) || [],
+          save: async (id, note) => id ? db.update("companies", id, { note }) : db.insert("companies", { id: Math.floor(Math.random() * 2000000000), entity_type: "doc_record", company_name: "Commercial document", note, created_by: currentUser.id, created_at: new Date().toISOString() }),
+          remove: async (id) => db.delete("companies", id),
+        }} />}
         {activeTab === "profile" && <ProfileTab user={currentUser} users={users} profiles={profiles} reload={loadAll} />}
         {activeTab === "accounting" && isCEO(currentUser.role) && <AccountingTab user={currentUser} />}
         {activeTab === "database" && <DatabaseTab user={currentUser} companies={companies} reload={loadAll} />}

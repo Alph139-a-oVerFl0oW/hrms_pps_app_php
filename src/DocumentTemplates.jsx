@@ -1,4 +1,4 @@
-import { useState, useMemo } from "react";
+import { useState, useMemo, useEffect } from "react";
 
 // Documents — generate the three procurement templates (Bill / payment-request letter, Commercial Invoice,
 // Warranty-Guarantee & Quality Assurance Certificate) on the PPS letterhead. Fields are editable and can be
@@ -47,6 +47,19 @@ const TEMPLATES = [
   { id: "invoice", label: "🧾 Commercial Invoice", hint: "Itemised invoice with totals" },
   { id: "warranty", label: "✅ Warranty & QA Certificate", hint: "Warranty / guarantee certificate" },
 ];
+const TYPE_META = {
+  bill: { label: "Bill / Payment Request", short: "Bill", icon: "📄", code: "BILL" },
+  invoice: { label: "Commercial Invoice", short: "Invoice", icon: "🧾", code: "INV" },
+  warranty: { label: "Warranty & QA Certificate", short: "Warranty", icon: "✅", code: "WAR" },
+};
+const todayISO = () => new Date().toISOString().slice(0, 10);
+const docTotal = (type, f) => type === "bill" ? n2(f.billAmount) : type === "invoice" ? f.items.reduce((s, it) => s + n2(it.qty) * n2(it.unit), 0) : null;
+function genNumber(type, existing) {
+  const code = TYPE_META[type].code;
+  const ymd = todayISO().replace(/-/g, "");
+  const seq = existing.filter(d => d.type === type).length + 1;
+  return `${code}-${ymd}-${String(seq).padStart(2, "0")}`;
+}
 
 const DEFAULT_ENCLOSURES = ["Commercial Invoice", "Delivery Challan", "Mosak-6.3 Challan", "Warranty Certificate", "Certificate of Origin", "Shipping Documents"];
 const BLANK_ITEM = { desc: "", coo: "China", qty: "", unit: "" };
@@ -157,11 +170,91 @@ const DOC_CSS = `
   .sheet-body table.items .words { font-weight: 700; text-transform: uppercase; }
 `;
 
-export default function DocumentTemplates({ user, users = [], tasks = [], ui }) {
+function openDoc(type, form, doPrint) {
+  const origin = window.location.origin;
+  const w = window.open("", "_blank");
+  if (!w) return;
+  const body = bodyFor(type, form);
+  const title = TYPE_META[type].label;
+  const printScript = doPrint
+    ? `function go(){setTimeout(function(){window.focus();window.print();},250);}if(document.readyState==='complete')go();else window.addEventListener('load',go);`
+    : ``;
+  w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
+    <style>
+      @page { size: A4; margin: 0; }
+      * { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; background: #525659; }
+      .toolbar { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; justify-content: center; padding: 12px; background: #2f3133; }
+      .toolbar button { font: 600 14px system-ui, sans-serif; padding: 9px 18px; border-radius: 8px; border: none; cursor: pointer; }
+      .toolbar .p { background: #65a30d; color: #fff; }
+      .toolbar .c { background: #4b4f52; color: #fff; }
+      .page { width: 210mm; min-height: 297mm; margin: 24px auto; padding: 42mm 20mm 40mm 20mm; background: #fff url('${origin}${LETTERHEAD}') top center / 100% 100% no-repeat; box-shadow: 0 6px 30px rgba(0,0,0,.5); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      ${DOC_CSS}
+      @media print { .toolbar { display: none; } html, body { background: #fff; } .page { margin: 0; box-shadow: none; } }
+    </style></head><body>
+    <div class="toolbar"><button class="p" onclick="window.print()">🖨 Print / Save as PDF</button><button class="c" onclick="window.close()">✕ Close</button></div>
+    <div class="page"><div class="sheet-body">${body}</div></div>
+    <script>${printScript}<\/script>
+    </body></html>`);
+  w.document.close();
+}
+
+export default function DocumentTemplates({ user, users = [], tasks = [], ui, store }) {
   const { Card, Btn, COLORS } = ui;
+  const [docs, setDocs] = useState([]);
+  const [loading, setLoading] = useState(true);
+  const [mode, setMode] = useState("list");       // "list" | "form"
+  const [menuOpen, setMenuOpen] = useState(false);
   const [tpl, setTpl] = useState("bill");
   const [f, setF] = useState(initialForm);
+  const [editId, setEditId] = useState(null);      // companies row id when editing an existing doc
+  const [curNumber, setCurNumber] = useState("");
+  const [curDate, setCurDate] = useState(todayISO());
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState("");
   const set = (k, v) => setF(p => ({ ...p, [k]: v }));
+
+  async function loadDocs() {
+    if (!store) { setLoading(false); return; }
+    setLoading(true);
+    try {
+      const rows = await store.list();
+      const parsed = (rows || []).map(r => { let d = {}; try { d = JSON.parse(r.note || "{}") || {}; } catch (e) {} return { id: r.id, ...d }; })
+        .filter(d => d.type && TYPE_META[d.type])
+        .sort((a, b) => (b.date || "").localeCompare(a.date || "") || (b.id - a.id));
+      setDocs(parsed);
+    } catch (e) { setDocs([]); }
+    setLoading(false);
+  }
+  useEffect(() => { loadDocs(); /* eslint-disable-next-line */ }, []);
+
+  function startNew(type) {
+    setMenuOpen(false); setErr("");
+    setTpl(type); setF(initialForm()); setEditId(null);
+    setCurNumber(genNumber(type, docs)); setCurDate(todayISO());
+    setMode("form");
+  }
+  function editDoc(d) {
+    setErr("");
+    setTpl(d.type); setF({ ...initialForm(), ...(d.form || {}) }); setEditId(d.id);
+    setCurNumber(d.number || genNumber(d.type, docs)); setCurDate(d.date || todayISO());
+    setMode("form");
+  }
+  async function saveDoc(goBack) {
+    if (!store) { setMode("list"); return; }
+    setSaving(true); setErr("");
+    const record = { type: tpl, number: curNumber, date: curDate, client: f.peCompany || "", total: docTotal(tpl, f), form: f, savedBy: user?.name || "", savedAt: new Date().toISOString() };
+    try {
+      await store.save(editId, JSON.stringify(record));
+      await loadDocs();
+      if (goBack) setMode("list");
+    } catch (e) { setErr("Could not save: " + e.message); }
+    setSaving(false);
+  }
+  async function removeDoc(d) {
+    if (!store || !window.confirm(`Delete ${d.number} (${TYPE_META[d.type].short})? This cannot be undone.`)) return;
+    try { await store.remove(d.id); await loadDocs(); } catch (e) { setErr("Could not delete: " + e.message); }
+  }
 
   const label = { display: "block", fontSize: 12, fontWeight: 600, color: COLORS.textMuted, marginBottom: 4 };
   const field = { width: "100%", padding: "8px 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: COLORS.card, color: COLORS.text, fontSize: 13, fontFamily: "inherit", boxSizing: "border-box" };
@@ -189,64 +282,98 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui }) 
   const addItem = () => setF(p => ({ ...p, items: [...p.items, { ...BLANK_ITEM }] }));
   const delItem = (i) => setF(p => ({ ...p, items: p.items.filter((_, j) => j !== i) }));
 
-  const body = bodyFor(tpl, f);
-  const title = TEMPLATES.find(t => t.id === tpl).label.replace(/^[^ ]+ /, "");
+  const th = { padding: "8px 10px", fontWeight: 600 };
+  const td = { padding: "10px", color: COLORS.text, verticalAlign: "top" };
+  const act = { border: "none", background: "transparent", cursor: "pointer", fontSize: 12, color: COLORS.text, padding: "2px 6px", fontFamily: "inherit", whiteSpace: "nowrap" };
 
-  function openDoc(doPrint) {
-    const origin = window.location.origin;
-    const w = window.open("", "_blank");
-    if (!w) return;
-    const printScript = doPrint
-      ? `function go(){setTimeout(function(){window.focus();window.print();},250);}if(document.readyState==='complete')go();else window.addEventListener('load',go);`
-      : ``;
-    w.document.write(`<!doctype html><html><head><meta charset="utf-8"><title>${esc(title)}</title>
-      <style>
-        @page { size: A4; margin: 0; }
-        * { box-sizing: border-box; }
-        html, body { margin: 0; padding: 0; background: #525659; }
-        .toolbar { position: sticky; top: 0; z-index: 10; display: flex; gap: 10px; justify-content: center; padding: 12px; background: #2f3133; }
-        .toolbar button { font: 600 14px system-ui, sans-serif; padding: 9px 18px; border-radius: 8px; border: none; cursor: pointer; }
-        .toolbar .p { background: #65a30d; color: #fff; }
-        .toolbar .c { background: #4b4f52; color: #fff; }
-        .page { width: 210mm; min-height: 297mm; margin: 24px auto; padding: 42mm 20mm 40mm 20mm; background: #fff url('${origin}${LETTERHEAD}') top center / 100% 100% no-repeat; box-shadow: 0 6px 30px rgba(0,0,0,.5); -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-        ${DOC_CSS}
-        @media print { .toolbar { display: none; } html, body { background: #fff; } .page { margin: 0; box-shadow: none; } }
-      </style></head><body>
-      <div class="toolbar"><button class="p" onclick="window.print()">🖨 Print / Save as PDF</button><button class="c" onclick="window.close()">✕ Close</button></div>
-      <div class="page"><div class="sheet-body">${body}</div></div>
-      <script>${printScript}<\/script>
-      </body></html>`);
-    w.document.close();
+  // ───────────────────────── LIST (history) VIEW ─────────────────────────
+  if (mode === "list") {
+    return (
+      <div style={{ padding: "20px 20px 110px", display: "flex", flexDirection: "column", gap: 16, width: "100%" }}>
+        <div style={{ display: "flex", alignItems: "flex-start", gap: 12, flexWrap: "wrap" }}>
+          <div style={{ flex: 1, minWidth: 220 }}>
+            <h2 style={{ margin: 0, color: COLORS.text, fontSize: 22 }}>📑 Document Templates</h2>
+            <div style={{ ...muted, marginTop: 4 }}>Your Bills, Commercial Invoices and Warranty certificates. Click <b>＋ New</b> to create one on the PPS letterhead; it is saved here so you can view, edit or print it any time.</div>
+          </div>
+          <div style={{ position: "relative" }}>
+            <Btn onClick={() => setMenuOpen(o => !o)}>＋ New ▾</Btn>
+            {menuOpen && <>
+              <div onClick={() => setMenuOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
+              <div style={{ position: "absolute", right: 0, top: "112%", zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 12, boxShadow: "0 12px 34px rgba(0,0,0,.2)", width: 290, overflow: "hidden" }}>
+                <div style={{ padding: "9px 14px", fontSize: 11, fontWeight: 700, color: COLORS.textMuted, textTransform: "uppercase", letterSpacing: ".5px" }}>Choose the document type</div>
+                {TEMPLATES.map(t => (
+                  <button key={t.id} onClick={() => startNew(t.id)} style={{ display: "block", width: "100%", textAlign: "left", padding: "11px 14px", border: "none", borderTop: `1px solid ${COLORS.border}`, background: "transparent", cursor: "pointer", fontFamily: "inherit" }}>
+                    <div style={{ fontWeight: 600, color: COLORS.text, fontSize: 14 }}>{t.label}</div>
+                    <div style={{ ...muted, marginTop: 2 }}>{t.hint}</div>
+                  </button>
+                ))}
+              </div>
+            </>}
+          </div>
+        </div>
+        {err && <div style={{ padding: "10px 14px", borderRadius: 10, fontSize: 13, background: COLORS.dangerBg, color: COLORS.danger }}>⚠️ {err}</div>}
+
+        <Card>
+          {loading ? <div style={{ ...muted, padding: "24px 0", textAlign: "center" }}>Loading…</div>
+            : docs.length === 0 ? (
+              <div style={{ textAlign: "center", padding: "44px 0", color: COLORS.textMuted }}>
+                <div style={{ fontSize: 34 }}>📄</div>
+                <div style={{ marginTop: 8, fontWeight: 600, color: COLORS.text }}>No documents yet</div>
+                <div style={{ ...muted, marginTop: 4 }}>Click <b>＋ New</b> to create your first document.</div>
+              </div>
+            ) : (
+              <div style={{ overflowX: "auto" }}>
+                <table style={{ width: "100%", borderCollapse: "collapse", fontSize: 13, minWidth: 740 }}>
+                  <thead><tr style={{ textAlign: "left", color: COLORS.textMuted, fontSize: 12, borderBottom: `2px solid ${COLORS.border}` }}>
+                    <th style={th}>Number</th><th style={th}>Type</th><th style={th}>Date</th><th style={th}>Client</th>
+                    <th style={{ ...th, textAlign: "right" }}>Amount</th><th style={{ ...th, textAlign: "right" }}>Actions</th>
+                  </tr></thead>
+                  <tbody>
+                    {docs.map(d => (
+                      <tr key={d.id} style={{ borderTop: `1px solid ${COLORS.border}` }}>
+                        <td style={td}><b style={{ color: COLORS.text }}>{d.number}</b></td>
+                        <td style={td}><span>{TYPE_META[d.type].icon} {TYPE_META[d.type].short}</span></td>
+                        <td style={td}>{d.date}</td>
+                        <td style={{ ...td, maxWidth: 240 }}>{d.client || "—"}</td>
+                        <td style={{ ...td, textAlign: "right", whiteSpace: "nowrap" }}>{d.total == null ? "—" : `৳${moneyBD(d.total)}`}</td>
+                        <td style={{ ...td, textAlign: "right" }}>
+                          <button style={{ ...act, color: COLORS.primary || "#15803d", fontWeight: 600 }} onClick={() => openDoc(d.type, d.form, false)}>👁 View</button>
+                          <button style={act} onClick={() => openDoc(d.type, d.form, true)}>🖨 Print</button>
+                          <button style={act} onClick={() => editDoc(d)}>✏️ Edit</button>
+                          <button style={{ ...act, color: COLORS.danger }} onClick={() => removeDoc(d)}>🗑</button>
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            )}
+        </Card>
+      </div>
+    );
   }
 
+  // ───────────────────────── FORM VIEW ─────────────────────────
+  const meta = TYPE_META[tpl];
   return (
     <div style={{ padding: "20px 20px 110px", display: "flex", flexDirection: "column", gap: 16, width: "100%" }}>
-      <div>
-        <h2 style={{ margin: 0, color: COLORS.text, fontSize: 22 }}>📑 Document Templates</h2>
-        <div style={{ ...muted, marginTop: 4 }}>Fill in the fields, then open the document with <b>Preview</b> or <b>Print / Save as PDF</b>. It opens full-size on the PPS letterhead, ready to print or save.</div>
+      <div style={{ display: "flex", alignItems: "center", gap: 12, flexWrap: "wrap" }}>
+        <Btn variant="ghost" onClick={() => setMode("list")}>← All documents</Btn>
+        <div>
+          <h2 style={{ margin: 0, color: COLORS.text, fontSize: 20 }}>{meta.icon} {meta.label}</h2>
+          <div style={{ ...muted, marginTop: 2 }}>{editId ? "Editing" : "New"} · {curNumber} · {curDate}</div>
+        </div>
       </div>
-
-      {/* template picker */}
-      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit,minmax(220px,1fr))", gap: 12 }}>
-        {TEMPLATES.map(t => {
-          const on = t.id === tpl;
-          return (
-            <button key={t.id} onClick={() => setTpl(t.id)} style={{ textAlign: "left", cursor: "pointer", border: `1.5px solid ${on ? (COLORS.primary || "#15803d") : COLORS.border}`, background: on ? (COLORS.primaryBg || "#f0fdf4") : COLORS.card, borderRadius: 12, padding: "12px 14px", fontFamily: "inherit" }}>
-              <div style={{ fontWeight: 700, color: on ? (COLORS.primary || "#15803d") : COLORS.text, fontSize: 14 }}>{t.label}</div>
-              <div style={{ ...muted, marginTop: 3 }}>{t.hint}</div>
-            </button>
-          );
-        })}
-      </div>
+      {err && <div style={{ padding: "10px 14px", borderRadius: 10, fontSize: 13, background: COLORS.dangerBg, color: COLORS.danger }}>⚠️ {err}</div>}
 
       <div style={{ width: "100%", maxWidth: 980 }}>
-        {/* ── form ── */}
         <Card>
           <div style={{ display: "flex", alignItems: "center", gap: 10, marginBottom: 12, flexWrap: "wrap" }}>
             <h3 style={{ margin: 0, fontSize: 16, color: COLORS.text }}>Details</h3>
             <div style={{ flex: 1 }} />
-            <Btn variant="ghost" onClick={() => openDoc(false)}>👁 Preview</Btn>
-            <Btn onClick={() => openDoc(true)}>🖨 Print / Save as PDF</Btn>
+            <Btn onClick={() => saveDoc(true)} disabled={saving}>{saving ? "Saving…" : (editId ? "💾 Update" : "💾 Save")}</Btn>
+            <Btn variant="ghost" onClick={() => openDoc(tpl, f, false)}>👁 Preview</Btn>
+            <Btn onClick={() => openDoc(tpl, f, true)}>🖨 Print / Save as PDF</Btn>
           </div>
 
           <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
