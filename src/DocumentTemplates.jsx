@@ -405,17 +405,28 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
               <div style={{ position: "relative" }}>
                 <label style={label}>Client / company</label>
                 <input value={f.peCompany} onChange={e => { pickCompany(e.target.value); setCompOpen(true); }} onFocus={() => setCompOpen(true)} placeholder="Pick from the Database, or type a new company" style={field} autoComplete="off" />
-                {compOpen && compMatches.length > 0 && <>
-                  <div onMouseDown={() => setCompOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
-                  <div style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, boxShadow: "0 12px 30px rgba(0,0,0,.2)", maxHeight: 300, overflowY: "auto" }}>
-                    {compMatches.map((n, i) => (
-                      <div key={i} onMouseDown={e => { e.preventDefault(); pickCompany(n); setCompOpen(false); }}
-                        style={{ padding: "9px 12px", cursor: "pointer", fontSize: 13, color: COLORS.text, borderTop: i ? `1px solid ${COLORS.border}` : "none" }}
-                        onMouseEnter={e => e.currentTarget.style.background = COLORS.primaryBg || "#f0fdf4"}
-                        onMouseLeave={e => e.currentTarget.style.background = "transparent"}>{n}</div>
-                    ))}
-                  </div>
-                </>}
+                {(() => {
+                  const typedQ = String(f.peCompany || "").trim();
+                  const showNewOpt = typedQ && !companyNames.some(n => n.toLowerCase() === typedQ.toLowerCase());
+                  if (!compOpen || (compMatches.length === 0 && !showNewOpt)) return null;
+                  return <>
+                    <div onMouseDown={() => setCompOpen(false)} style={{ position: "fixed", inset: 0, zIndex: 40 }} />
+                    <div style={{ position: "absolute", left: 0, right: 0, top: "100%", marginTop: 4, zIndex: 50, background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 10, boxShadow: "0 12px 30px rgba(0,0,0,.2)", maxHeight: 300, overflowY: "auto" }}>
+                      {compMatches.map((n, i) => (
+                        <div key={i} onMouseDown={e => { e.preventDefault(); pickCompany(n); setCompOpen(false); }}
+                          style={{ padding: "9px 12px", cursor: "pointer", fontSize: 13, color: COLORS.text, borderTop: i ? `1px solid ${COLORS.border}` : "none" }}
+                          onMouseEnter={e => e.currentTarget.style.background = COLORS.primaryBg || "#f0fdf4"}
+                          onMouseLeave={e => e.currentTarget.style.background = "transparent"}>{n}</div>
+                      ))}
+                      {showNewOpt && (
+                        <div onMouseDown={e => { e.preventDefault(); pickCompany(typedQ); setCompOpen(false); }}
+                          style={{ position: "sticky", bottom: 0, padding: "10px 12px", cursor: "pointer", fontSize: 13, fontWeight: 700, color: COLORS.primary || "#15803d", background: COLORS.primaryBg || "#f0fdf4", borderTop: `1px solid ${COLORS.border}` }}>
+                          ＋ Use “{typedQ}” as a new company
+                        </div>
+                      )}
+                    </div>
+                  </>;
+                })()}
                 <div style={{ ...muted, marginTop: 4 }}>Choose one of your {companyNames.length} saved companies, or just type a new name.</div>
               </div>
               <Input k="peAddress" lab="Client address" ph="Nalka, Sirajganj" />
