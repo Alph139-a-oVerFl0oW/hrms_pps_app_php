@@ -1507,7 +1507,7 @@ export default function App() {
         {activeTab === "admin" && <AdminTab user={currentUser} users={users} reload={loadAll} officeConfig={officeConfig} manualOverrides={manualOverrides} setManualOverrides={setManualOverrides} />}
         {activeTab === "myreports" && !isCEO(currentUser.role) && <MyReports user={currentUser} apiBase={API_BASE} apiKey={API_KEY} ui={{ Card, Btn, COLORS }} />}
         {activeTab === "taxreceipts" && <TaxReceipts user={currentUser} users={users} tasks={tasks} apiBase={API_BASE} apiKey={API_KEY} ui={{ Card, Btn, COLORS }} />}
-        {activeTab === "documents" && <DocumentTemplates user={currentUser} users={users} tasks={tasks} ui={{ Card, Btn, COLORS }} store={{
+        {activeTab === "documents" && <DocumentTemplates user={currentUser} users={users} tasks={tasks} companies={companies} ui={{ Card, Btn, COLORS }} store={{
           list: async () => (await db.get("companies", "entity_type=eq.doc_record")) || [],
           save: async (id, note) => id ? db.update("companies", id, { note }) : db.insert("companies", { id: Math.floor(Math.random() * 2000000000), entity_type: "doc_record", company_name: "Commercial document", note, created_by: currentUser.id, created_at: new Date().toISOString() }),
           remove: async (id) => db.delete("companies", id),

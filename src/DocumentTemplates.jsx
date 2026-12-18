@@ -199,7 +199,7 @@ function openDoc(type, form, doPrint) {
   w.document.close();
 }
 
-export default function DocumentTemplates({ user, users = [], tasks = [], ui, store }) {
+export default function DocumentTemplates({ user, users = [], tasks = [], ui, store, companies = [] }) {
   const { Card, Btn, COLORS } = ui;
   const [docs, setDocs] = useState([]);
   const [loading, setLoading] = useState(true);
@@ -281,6 +281,13 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
   const setItem = (i, k, v) => setF(p => ({ ...p, items: p.items.map((it, j) => j === i ? { ...it, [k]: v } : it) }));
   const addItem = () => setF(p => ({ ...p, items: [...p.items, { ...BLANK_ITEM }] }));
   const delItem = (i) => setF(p => ({ ...p, items: p.items.filter((_, j) => j !== i) }));
+
+  // Company directory (from the Database page): used as suggestions for the Client / company field.
+  const companyNames = useMemo(() => Array.from(new Set((companies || []).map(c => c.company_name).filter(Boolean))).sort((a, b) => a.localeCompare(b)), [companies]);
+  const compByName = useMemo(() => { const m = {}; for (const c of companies || []) if (c.company_name) m[String(c.company_name).trim().toLowerCase()] = c; return m; }, [companies]);
+  function pickCompany(name) {
+    setF(p => { const mt = compByName[String(name).trim().toLowerCase()]; return { ...p, peCompany: name, ...(mt ? { peAddress: mt.address || mt.country || p.peAddress } : {}) }; });
+  }
 
   const th = { padding: "8px 10px", fontWeight: 600 };
   const td = { padding: "10px", color: COLORS.text, verticalAlign: "top" };
@@ -387,7 +394,12 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
 
             <Input k="pe1" lab="Addressee (designation)" ph="The General Manager (Administration)" />
             <Row>
-              <Input k="peCompany" lab="Client / company" ph="Pashchimanchal Gas Company Limited" />
+              <div>
+                <label style={label}>Client / company</label>
+                <input list="pps-company-list" value={f.peCompany} onChange={e => pickCompany(e.target.value)} placeholder="Pick from the Database, or type a new company" style={field} />
+                <datalist id="pps-company-list">{companyNames.map((n, i) => <option key={i} value={n} />)}</datalist>
+                <div style={{ ...muted, marginTop: 4 }}>Choose one of your {companyNames.length} saved companies, or just type a new name.</div>
+              </div>
               <Input k="peAddress" lab="Client address" ph="Nalka, Sirajganj" />
             </Row>
             <Row cols="1.4fr 1fr">
