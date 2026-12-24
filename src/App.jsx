@@ -3803,6 +3803,285 @@ function AwardedRow({ t, users, reload, addNotif, isManager, user, mobile = fals
   );
 }
 
+// ─────────────────────────────────────────────────────────────────────────────
+// Send Inquiry — "✉️ message box" on the Active tab.
+// Ports the production app's Send Inquiry feature. It talks to four backend
+// endpoints (same folder as api.php): tender-forms.php, find-suppliers.php,
+// gmail-draft.php. ("Load from eGP" reads tables the "PPS eGP Helper" Chrome
+// extension saved to tender-forms.php; "Read items" parses what's pasted.)
+// ─────────────────────────────────────────────────────────────────────────────
+const inqEndpoint = (file) => API_BASE.replace(/api\.php.*$/, file);
+
+// Parse a Technical-Specifications table (tab/newline text copied from eGP).
+// Each row → { no, name, brand }. Brand comes from a "Brand: X" anywhere in the row.
+function parseTechTable(text) {
+  const out = [];
+  String(text || "").split(/\r?\n/).forEach((line) => {
+    const cells = line.split("\t").map((c) => c.trim());
+    if (!cells.some(Boolean)) return;
+    const joined = cells.join(" ");
+    // skip header rows
+    if (/item\s*no|name of goods|description of (item|goods)|technical specification/i.test(joined) && !/^\d/.test(cells[0])) return;
+    const m0 = cells[0].match(/^0*(\d{1,3})\b/);
+    const no = m0 ? m0[1] : "";
+    const bm = joined.match(/brand\s*:?\s*([^\t|;]+?)(?:\s{2,}|$|\t|\||;)/i);
+    const brand = bm ? bm[1].trim() : "";
+    // name = the longest non-numeric, non-brand cell
+    let name = "";
+    cells.forEach((c, i) => {
+      if (i === 0) return;
+      const clean = c.replace(/brand\s*:?.*/i, "").trim();
+      if (clean.length > name.length && !/^\d[\d,.\s]*$/.test(clean)) name = clean;
+    });
+    if (!name && cells[1]) name = cells[1];
+    if (no || name) out.push({ no, name, brand });
+  });
+  return out;
+}
+
+// Parse a Price-Schedule table → { no → quantity }.
+function parsePriceTable(text) {
+  const map = {};
+  String(text || "").split(/\r?\n/).forEach((line) => {
+    const cells = line.split("\t").map((c) => c.trim());
+    if (!cells.some(Boolean)) return;
+    const m0 = cells[0].match(/^0*(\d{1,3})\b/);
+    if (!m0) return;
+    const no = m0[1];
+    // quantity = first integer-looking cell after the first that isn't a huge/price number
+    let qty = "";
+    for (let i = 1; i < cells.length; i++) {
+      const v = cells[i].replace(/,/g, "");
+      if (/^\d{1,6}(\.\d+)?$/.test(v)) { qty = v.replace(/\.0+$/, ""); break; }
+    }
+    if (qty) map[no] = qty;
+  });
+  return map;
+}
+
+function SendInquiryModal({ task, onClose }) {
+  const open = !!task;
+  const tenderId = String(task?.id || "").replace(/\D/g, "");
+  const [tech, setTech] = useState("");
+  const [price, setPrice] = useState("");
+  const [items, setItems] = useState([]);          // [{no,name,brand,qty}]
+  const [brand, setBrand] = useState("");
+  const [loadingEgp, setLoadingEgp] = useState(false);
+  const [egpMsg, setEgpMsg] = useState("");
+  const [suppliers, setSuppliers] = useState([]);  // [{id,name,country,website,contact_url,note,checked,emails:[]}]
+  const [searching, setSearching] = useState(false);
+  const [gettingEmails, setGettingEmails] = useState(false);
+  const [supMsg, setSupMsg] = useState("");
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [drafting, setDrafting] = useState(false);
+  const [draftMsg, setDraftMsg] = useState("");
+  const [cfg, setCfg] = useState({ supplier: null, gmail: null });
+
+  useEffect(() => {
+    if (!open) return;
+    // reset per tender
+    setTech(""); setPrice(""); setItems([]); setBrand(""); setEgpMsg("");
+    setSuppliers([]); setSupMsg(""); setDraftMsg("");
+    setSubject(`Price inquiry — ${task?.title || "Tender " + tenderId}`);
+    setBody(`Dear Sir/Madam,\n\nWe are preparing a quotation for the following requirement and would like to request your best price, delivery time and warranty for the items listed below.\n\n(Items listed below)\n\nPlease share your quotation at your earliest convenience.\n\nBest regards,\nPremier Power Solutions`);
+    // status checks (best-effort)
+    (async () => {
+      try {
+        const r = await fetch(inqEndpoint("find-suppliers.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "status" }) });
+        const d = await r.json();
+        setCfg((c) => ({ ...c, supplier: d }));
+      } catch (e) { setCfg((c) => ({ ...c, supplier: { error: true } })); }
+      try {
+        const r = await fetch(inqEndpoint("gmail-draft.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "status" }) });
+        const d = await r.json();
+        setCfg((c) => ({ ...c, gmail: d }));
+      } catch (e) { setCfg((c) => ({ ...c, gmail: { error: true } })); }
+    })();
+  }, [open, tenderId]);
+
+  function readItems(techText, priceText) {
+    const techRows = parseTechTable(techText);
+    const qtyMap = parsePriceTable(priceText);
+    const merged = techRows.map((r) => ({ ...r, qty: qtyMap[r.no] || "" }));
+    // if tech was empty but price had rows, still show them
+    if (!merged.length && Object.keys(qtyMap).length) {
+      Object.keys(qtyMap).forEach((no) => merged.push({ no, name: "", brand: "", qty: qtyMap[no] }));
+    }
+    setItems(merged);
+    if (!brand) { const b = merged.find((m) => m.brand); if (b) setBrand(b.brand); }
+    return merged;
+  }
+
+  async function loadFromEgp() {
+    if (!tenderId) { setEgpMsg("No tender number on this task."); return; }
+    setLoadingEgp(true); setEgpMsg("");
+    try {
+      const r = await fetch(inqEndpoint("tender-forms.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "get", tender_id: tenderId }) });
+      const d = await r.json();
+      if (d.error) { setEgpMsg("⚠️ " + d.error); return; }
+      const t = d.tech?.text || "", p = d.price?.text || "";
+      if (!t && !p) { setEgpMsg("Nothing saved from eGP yet for this tender. Use the “PPS eGP Helper” Chrome button on the tender page, or paste the tables below."); return; }
+      if (t) setTech(t);
+      if (p) setPrice(p);
+      readItems(t, p);
+      setEgpMsg(`Loaded from eGP${d.tech ? " · tech " + (d.tech.at || "") : ""}${d.price ? " · price " + (d.price.at || "") : ""}`);
+    } catch (e) {
+      setEgpMsg("⚠️ Could not reach tender-forms.php");
+    } finally { setLoadingEgp(false); }
+  }
+
+  const productList = items.map((i) => i.name).filter(Boolean);
+
+  async function findSuppliers() {
+    if (!brand && !productList.length) { setSupMsg("Read the items first (or type a brand) so there's something to search for."); return; }
+    setSearching(true); setSupMsg(""); setSuppliers([]);
+    try {
+      const r = await fetch(inqEndpoint("find-suppliers.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "search", brand, products: productList.slice(0, 12), count: 30 }) });
+      const d = await r.json();
+      if (d.error) { setSupMsg("⚠️ " + d.error); return; }
+      const list = (d.companies || []).map((c, i) => ({ id: "s" + i, ...c, checked: true, emails: [] }));
+      setSuppliers(list);
+      setSupMsg(list.length ? `${list.length} companies found${d.filtered ? " (AI-filtered)" : " (unfiltered — check them)"}.` : "No companies found.");
+    } catch (e) {
+      setSupMsg("⚠️ Could not reach find-suppliers.php");
+    } finally { setSearching(false); }
+  }
+
+  async function getEmails() {
+    const chosen = suppliers.filter((s) => s.checked).slice(0, 8);
+    if (!chosen.length) { setSupMsg("Tick at least one company first."); return; }
+    setGettingEmails(true); setSupMsg("");
+    try {
+      const r = await fetch(inqEndpoint("find-suppliers.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "emails", companies: chosen.map((c) => ({ id: c.id, website: c.website, contact_url: c.contact_url })) }) });
+      const d = await r.json();
+      if (d.error) { setSupMsg("⚠️ " + d.error); return; }
+      const byId = {}; (d.results || []).forEach((x) => { byId[x.id] = (x.emails || []).map((e) => e.email); });
+      setSuppliers((prev) => prev.map((s) => ({ ...s, emails: byId[s.id] || s.emails })));
+      const total = Object.values(byId).reduce((a, b) => a + b.length, 0);
+      setSupMsg(total ? `Found ${total} email address${total === 1 ? "" : "es"}.` : "No published email addresses were found on those sites.");
+    } catch (e) {
+      setSupMsg("⚠️ Could not reach find-suppliers.php");
+    } finally { setGettingEmails(false); }
+  }
+
+  const allEmails = Array.from(new Set(suppliers.filter((s) => s.checked).flatMap((s) => s.emails)));
+
+  async function createDraft() {
+    if (!allEmails.length) { setDraftMsg("No recipient email addresses yet — find suppliers and get their emails first."); return; }
+    setDrafting(true); setDraftMsg("");
+    const itemLines = items.map((i) => `${i.no ? i.no + ". " : ""}${i.name}${i.brand ? " (Brand: " + i.brand + ")" : ""}${i.qty ? " — Qty: " + i.qty : ""}`).join("\n");
+    const fullBody = body.replace("(Items listed below)", itemLines || "(see attached)");
+    try {
+      const r = await fetch(inqEndpoint("gmail-draft.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: API_KEY, action: "create", bcc: allEmails, subject, body: fullBody }) });
+      const d = await r.json();
+      if (d.error) { setDraftMsg("⚠️ " + d.error); return; }
+      setDraftMsg(`Draft created in ${d.email || "Gmail"} — opening…`);
+      if (d.url) window.open(d.url, "_blank", "noopener");
+    } catch (e) {
+      setDraftMsg("⚠️ Could not reach gmail-draft.php");
+    } finally { setDrafting(false); }
+  }
+
+  if (!open) return null;
+
+  const sectionTitle = { fontSize: 14, fontWeight: 700, margin: "18px 0 8px" };
+  const ta = { width: "100%", minHeight: 110, padding: "10px 12px", borderRadius: 10, border: `1px solid ${COLORS.border}`, background: COLORS.card, color: COLORS.text, fontSize: 13, fontFamily: "inherit", boxSizing: "border-box", resize: "vertical" };
+  const lbl = { fontSize: 12, fontWeight: 700, color: COLORS.textMuted, marginBottom: 4, display: "block" };
+  const smallBtn = { background: COLORS.card, border: `1px solid ${COLORS.border}`, borderRadius: 8, padding: "7px 12px", fontSize: 13, fontWeight: 600, cursor: "pointer", color: COLORS.text };
+
+  return createPortal(
+    <Modal open={open} onClose={onClose} title="✉️ Send Inquiry" subtitle={`Tender ${tenderId} — ${task?.title || ""}`} width={720}>
+      <div style={{ padding: "4px 20px 20px" }}>
+        {/* STEP 1 — the two tender forms */}
+        <div style={sectionTitle}>1. Paste the two tender forms</div>
+        <div style={{ fontSize: 12.5, color: COLORS.textMuted, marginBottom: 12, lineHeight: 1.5 }}>
+          <b>A. Technical Specifications</b> gives item names, details and the manufacturer (the “Brand: …” in each item); <b>B. Price Schedule</b> gives the quantities. Or click <b>Load from eGP</b> if you captured them with the Chrome helper.
+        </div>
+        <label style={lbl}>A. Technical Specifications and Compliance of Goods</label>
+        <textarea style={ta} value={tech} onChange={(e) => setTech(e.target.value)} placeholder="Paste the Technical Specifications table here…" />
+        <label style={{ ...lbl, marginTop: 12 }}>B. Price Schedule for Goods (quantities)</label>
+        <textarea style={ta} value={price} onChange={(e) => setPrice(e.target.value)} placeholder="Paste the Price Schedule table here…" />
+        <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 10 }}>
+          <button style={smallBtn} onClick={() => readItems(tech, price)}>📋 Read items</button>
+          <button style={smallBtn} onClick={loadFromEgp} disabled={loadingEgp}>{loadingEgp ? "⏳ Loading…" : "📥 Load from eGP"}</button>
+          {egpMsg && <span style={{ fontSize: 12, color: COLORS.textMuted }}>{egpMsg}</span>}
+        </div>
+
+        {/* parsed items */}
+        {items.length > 0 && (
+          <div style={{ marginTop: 14, border: `1px solid ${COLORS.border}`, borderRadius: 10, overflow: "hidden" }}>
+            <div style={{ padding: "8px 12px", background: COLORS.bgSoft || COLORS.card, fontSize: 12, fontWeight: 700 }}>{items.length} item{items.length === 1 ? "" : "s"}</div>
+            <div style={{ maxHeight: 180, overflowY: "auto" }}>
+              {items.map((it, i) => (
+                <div key={i} style={{ display: "grid", gridTemplateColumns: "28px 1fr 120px 60px", gap: 8, padding: "7px 12px", borderTop: `1px solid ${COLORS.border}`, fontSize: 12.5, alignItems: "center" }}>
+                  <span style={{ color: COLORS.textMuted }}>{it.no || "•"}</span>
+                  <span>{it.name || <em style={{ color: COLORS.textMuted }}>(no name)</em>}</span>
+                  <span style={{ color: COLORS.textMuted }}>{it.brand || "—"}</span>
+                  <span style={{ textAlign: "right" }}>{it.qty || "—"}</span>
+                </div>
+              ))}
+            </div>
+          </div>
+        )}
+
+        {/* STEP 2 — suppliers */}
+        <div style={sectionTitle}>2. Find suppliers</div>
+        {cfg.supplier && !cfg.supplier.error && cfg.supplier.configured === false && (
+          <div style={{ fontSize: 12, color: COLORS.danger, marginBottom: 8 }}>Supplier search isn’t set up on the server yet (missing Tavily key in ai-config.php).</div>
+        )}
+        <div style={{ display: "grid", gridTemplateColumns: "1fr auto", gap: 8, alignItems: "end" }}>
+          <div>
+            <label style={lbl}>Brand (manufacturer named in the tender — “or equivalent”)</label>
+            <input value={brand} onChange={(e) => setBrand(e.target.value)} placeholder="e.g. Vertiv, Riello, APC…" style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: COLORS.card, color: COLORS.text, fontSize: 13, boxSizing: "border-box" }} />
+          </div>
+          <button style={{ ...smallBtn, borderColor: COLORS.primary, color: COLORS.primary, fontWeight: 700 }} onClick={findSuppliers} disabled={searching}>{searching ? "⏳ Searching…" : "🔎 Find Suppliers"}</button>
+        </div>
+        {supMsg && <div style={{ fontSize: 12, color: COLORS.textMuted, marginTop: 8 }}>{supMsg}</div>}
+
+        {suppliers.length > 0 && (
+          <div style={{ marginTop: 10, border: `1px solid ${COLORS.border}`, borderRadius: 10, overflow: "hidden" }}>
+            <div style={{ maxHeight: 240, overflowY: "auto" }}>
+              {suppliers.map((s) => (
+                <div key={s.id} style={{ display: "flex", gap: 10, padding: "9px 12px", borderTop: `1px solid ${COLORS.border}`, fontSize: 12.5, alignItems: "flex-start" }}>
+                  <input type="checkbox" checked={s.checked} onChange={(e) => setSuppliers((prev) => prev.map((x) => x.id === s.id ? { ...x, checked: e.target.checked } : x))} style={{ marginTop: 3 }} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 700 }}>{s.name} {s.country && <span style={{ color: COLORS.textMuted, fontWeight: 400 }}>· {s.country}</span>}</div>
+                    {s.website && <a href={s.website} target="_blank" rel="noopener noreferrer" style={{ color: COLORS.primary, fontSize: 12, wordBreak: "break-all" }}>{s.website}</a>}
+                    {s.note && <div style={{ color: COLORS.textMuted, fontSize: 11.5, marginTop: 2 }}>{s.note}</div>}
+                    {s.emails?.length > 0 && <div style={{ marginTop: 3, color: COLORS.success, fontSize: 12 }}>✉ {s.emails.join(", ")}</div>}
+                  </div>
+                </div>
+              ))}
+            </div>
+            <div style={{ padding: "8px 12px", borderTop: `1px solid ${COLORS.border}`, display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+              <button style={smallBtn} onClick={getEmails} disabled={gettingEmails}>{gettingEmails ? "⏳ Reading sites…" : "📧 Get emails"}</button>
+              <span style={{ fontSize: 12, color: COLORS.textMuted }}>{allEmails.length} recipient{allEmails.length === 1 ? "" : "s"} selected</span>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 3 — the email */}
+        <div style={sectionTitle}>3. Inquiry email</div>
+        {cfg.gmail && !cfg.gmail.error && cfg.gmail.configured === false && (
+          <div style={{ fontSize: 12, color: COLORS.danger, marginBottom: 8 }}>Gmail drafts aren’t set up on the server yet (Google sign-in missing).</div>
+        )}
+        <label style={lbl}>Subject</label>
+        <input value={subject} onChange={(e) => setSubject(e.target.value)} style={{ width: "100%", padding: "8px 10px", borderRadius: 8, border: `1px solid ${COLORS.border}`, background: COLORS.card, color: COLORS.text, fontSize: 13, boxSizing: "border-box", marginBottom: 10 }} />
+        <label style={lbl}>Message (the item list replaces “(Items listed below)” automatically)</label>
+        <textarea style={{ ...ta, minHeight: 150 }} value={body} onChange={(e) => setBody(e.target.value)} />
+        <div style={{ display: "flex", gap: 10, alignItems: "center", marginTop: 12, flexWrap: "wrap" }}>
+          <Btn onClick={createDraft} disabled={drafting}>{drafting ? "Creating…" : "✉️ Create Gmail draft"}</Btn>
+          <Btn variant="ghost" onClick={onClose}>Close</Btn>
+          {draftMsg && <span style={{ fontSize: 12.5, color: draftMsg.startsWith("⚠️") ? COLORS.danger : COLORS.textMuted }}>{draftMsg}</span>}
+        </div>
+        <div style={{ fontSize: 11.5, color: COLORS.textMuted, marginTop: 8 }}>The draft opens in Gmail with your sender and signature. Recipients go in <b>Bcc</b>. Nothing is sent automatically.</div>
+      </div>
+    </Modal>,
+    document.body
+  );
+}
+
 // "Projects" combines two complete modules under one nav item, switched via an
 // internal sub-tab bar: Task Management (the full Tasks module, unchanged) and
 // Project Analysis (the full project-accounts module, unchanged).
@@ -3864,6 +4143,7 @@ function TasksTab({ user, users, tasks, reload, addNotif, allNotifications, task
     }
   }, [navHint]);
   const [showModal, setShowModal] = useState(false);
+  const [inquiryTask, setInquiryTask] = useState(null);   // Active-tab "✉️ Send Inquiry"
   const [showAwardedModal, setShowAwardedModal] = useState(false);
   const [awardedTask, setAwardedTask] = useState(null);
   const [editTask, setEditTask] = useState(null);
@@ -4712,6 +4992,7 @@ function TasksTab({ user, users, tasks, reload, addNotif, allNotifications, task
                       </td>
                       <td style={{ padding:"10px 10px", background:COLORS.card, borderTop:`1px solid ${COLORS.border}`, borderRight:`1px solid ${COLORS.border}`, borderBottom:`1px solid ${COLORS.border}`, borderTopRightRadius:12, borderBottomRightRadius:12 }}>
                         <div style={{display:"flex",gap:4}}>
+                          <button onClick={()=>setInquiryTask(t)} title="Send Inquiry" style={{background:"none",border:"none",cursor:"pointer",fontSize:14}}>✉️</button>
                           <button onClick={()=>openEdit(t, true)} title="Edit" style={{background:"none",border:"none",cursor:"pointer",fontSize:14}}>✏️</button>
                           {isManager && <button onClick={()=>deleteTask(t.id)} title="Delete" style={{background:"none",border:"none",cursor:"pointer",fontSize:14}}>🗑️</button>}
                         </div>
@@ -4768,6 +5049,7 @@ function TasksTab({ user, users, tasks, reload, addNotif, allNotifications, task
             // visible without expanding — everything else stays inside the expandable section.
             const renderActions = t => (
               <>
+                <button onClick={()=>setInquiryTask(t)} style={{ background:"none", border:`1px solid ${COLORS.border}`, borderRadius:6, cursor:"pointer", fontSize:12, padding:"5px 10px" }}>✉️ Inquiry</button>
                 <button onClick={()=>openEdit(t, true)} style={{ background:"none", border:`1px solid ${COLORS.border}`, borderRadius:6, cursor:"pointer", fontSize:12, padding:"5px 10px" }}>✏️ Edit</button>
                 {isManager && <button onClick={()=>deleteTask(t.id)} style={{ background:"none", border:`1px solid ${COLORS.border}`, borderRadius:6, cursor:"pointer", fontSize:12, padding:"5px 10px" }}>🗑️ Delete</button>}
               </>
@@ -5368,6 +5650,9 @@ function TasksTab({ user, users, tasks, reload, addNotif, allNotifications, task
           }
         </Card>
       )}
+
+      {/* SEND INQUIRY MODAL (Active tab) */}
+      <SendInquiryModal task={inquiryTask} onClose={() => setInquiryTask(null)} />
 
       {/* EMERGENCY ASSIGNMENT SEND MODAL */}
       <Modal open={showEAModal} onClose={() => { setShowEAModal(false); setEaForm({ to:"", message:"" }); }} title="🚨 Send Emergency Assignment" width={480}>
