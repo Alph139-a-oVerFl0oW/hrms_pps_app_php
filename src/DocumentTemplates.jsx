@@ -240,6 +240,13 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
     setCurNumber(d.number || genNumber(d.type, docs)); setCurDate(d.date || todayISO());
     setMode("form");
   }
+  // Reuse: open a saved document as a brand-new one (copy its content, fresh number + today's date, not editing the original)
+  function reuseDoc(d) {
+    setMenuOpen(false); setErr("");
+    setTpl(d.type); setF({ ...initialForm(), ...(d.form || {}) }); setEditId(null);
+    setCurNumber(genNumber(d.type, docs)); setCurDate(todayISO());
+    setMode("form");
+  }
   async function saveDoc(goBack) {
     if (!store) { setMode("list"); return; }
     setSaving(true); setErr("");
@@ -356,6 +363,7 @@ export default function DocumentTemplates({ user, users = [], tasks = [], ui, st
                           <button style={{ ...act, color: COLORS.primary || "#15803d", fontWeight: 600 }} onClick={() => openDoc(d.type, d.form, false)}>👁 View</button>
                           <button style={act} onClick={() => openDoc(d.type, d.form, true)}>🖨 Print</button>
                           <button style={act} onClick={() => editDoc(d)}>✏️ Edit</button>
+                          <button style={act} onClick={() => reuseDoc(d)} title="Start a new document from this one">📄 Reuse</button>
                           <button style={{ ...act, color: COLORS.danger }} onClick={() => removeDoc(d)}>🗑</button>
                         </td>
                       </tr>
