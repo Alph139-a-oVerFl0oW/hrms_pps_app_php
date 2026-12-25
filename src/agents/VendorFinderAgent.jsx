@@ -6,6 +6,28 @@ import { agentCall, agentUpload, shrinkImage, downloadCsv, openPdfReport, htmlTa
 
 const TYPE_LABEL = { manufacturer: "Manufacturer", distributor: "Distributor / dealer", service: "Service partner", similar: "Similar product" };
 
+// Parse an eGP Technical-Specifications table (tab/newline text) into items.
+// Each row → { no, name, brand, detail }. Brand comes from "Brand: X" in the row;
+// detail is the full spec text (used to fill the Vendor Finder description).
+function parseTechForVendor(text) {
+  const out = [];
+  String(text || "").split(/\r?\n/).forEach((line) => {
+    const cells = line.split("\t").map((c) => c.trim());
+    if (!cells.some(Boolean)) return;
+    const joined = cells.join(" ");
+    if (/item\s*no|name of goods|description of (item|goods)|technical specification/i.test(joined) && !/^\d/.test(cells[0])) return; // header row
+    const m0 = cells[0].match(/^0*(\d{1,3})\b/);
+    const no = m0 ? m0[1] : "";
+    const bm = joined.match(/brand\s*:?\s*([^\t|;]+?)(?:\s{2,}|$|\t|\||;)/i);
+    const brand = bm ? bm[1].trim() : "";
+    const detail = cells.slice(m0 ? 1 : 0).join(" — ").replace(/\s*—\s*brand\s*:?.*/i, "").replace(/brand\s*:?.*/i, "").trim();
+    let name = "";
+    cells.forEach((c, i) => { if (i === 0 && m0) return; const cl = c.replace(/brand\s*:?.*/i, "").trim(); if (cl.length > name.length && !/^\d[\d,.\s]*$/.test(cl)) name = cl; });
+    if (no || name || detail) out.push({ no, name: name || detail, brand, detail: detail || name });
+  });
+  return out;
+}
+
 export default function VendorFinderAgent({ user, apiBase, apiKey, ui, onHandoff }) {
   const { Card, Btn, Input, COLORS } = ui;
   const [product, setProduct] = useState({ maker: "", model: "", part_numbers: "", description: "" });
@@ -19,6 +41,12 @@ export default function VendorFinderAgent({ user, apiBase, apiKey, ui, onHandoff
   const [error, setError] = useState("");
   const [info, setInfo] = useState("");
   const [seconds, setSeconds] = useState(0);
+  // eGP tender → product
+  const [tenderId, setTenderId] = useState("");
+  const [techText, setTechText] = useState("");
+  const [egpItems, setEgpItems] = useState([]);
+  const [egpMsg, setEgpMsg] = useState("");
+  const [egpBusy, setEgpBusy] = useState(false);
   // Seconds counter while a step is running, so a slow answer doesn't look frozen.
   useEffect(() => {
     if (!busy) { setSeconds(0); return; }
@@ -79,6 +107,33 @@ export default function VendorFinderAgent({ user, apiBase, apiKey, ui, onHandoff
     } catch (e) { setError(e.message); } finally { setBusy(""); }
   }
 
+  // ── eGP tender helpers ───────────────────────────────────────────────
+  const egpEndpoint = (f) => apiBase.replace(/api\.php.*$/, f);
+  async function loadEgp() {
+    const id = String(tenderId).replace(/\D/g, "");
+    if (id.length < 3) { setEgpMsg("Enter the tender number first."); return; }
+    setEgpBusy(true); setEgpMsg("");
+    try {
+      const r = await fetch(egpEndpoint("tender-forms.php"), { method: "POST", headers: { "Content-Type": "text/plain" }, body: JSON.stringify({ apikey: apiKey, action: "get", tender_id: id }) });
+      const d = await r.json();
+      if (d.error) { setEgpMsg("⚠️ " + d.error); return; }
+      const t = d.tech?.text || "";
+      if (!t) { setEgpMsg("Nothing saved from eGP for this tender yet. Paste the Technical Specifications below instead."); return; }
+      setTechText(t);
+      const items = parseTechForVendor(t); setEgpItems(items);
+      setEgpMsg(items.length ? `Loaded ${items.length} item(s) from eGP.` : "Loaded, but no items could be read.");
+    } catch (e) { setEgpMsg("⚠️ Could not reach tender-forms.php"); } finally { setEgpBusy(false); }
+  }
+  function readEgpItems() {
+    const items = parseTechForVendor(techText);
+    setEgpItems(items);
+    setEgpMsg(items.length ? `Read ${items.length} item(s).` : "No items could be read from that table.");
+  }
+  function useItem(it) {
+    setProduct(p => ({ maker: it.brand || p.maker, model: p.model, part_numbers: p.part_numbers, description: it.detail || it.name || p.description }));
+    setError(""); setInfo(`Filled from item ${it.no || ""}${it.brand ? " (" + it.brand + ")" : ""}. Check the fields, then Find vendors.`);
+  }
+
   const update = (id, patch) => setVendors(vs => vs.map(v => v._id === id ? { ...v, ...patch } : v));
   const toggle = (id) => setSelected(s => { const n = new Set(s); n.has(id) ? n.delete(id) : n.add(id); return n; });
   const remove = (id) => { setVendors(vs => vs.filter(v => v._id !== id)); setSelected(s => { const n = new Set(s); n.delete(id); return n; }); };
@@ -129,7 +184,37 @@ export default function VendorFinderAgent({ user, apiBase, apiKey, ui, onHandoff
 
       <Card>
         <h3 style={h3}>1. Product</h3>
-        <div style={{ ...muted, marginBottom: 12 }}>Upload nameplate photos or spec PDFs and click <b>Read from files</b>, or type the details yourself. The more exact the model and part numbers, the better the results.</div>
+        <div style={{ ...muted, marginBottom: 12 }}>Pull the published specs from an <b>eGP tender</b>, upload nameplate photos / spec PDFs and click <b>Read from files</b>, or type the details yourself. The more exact the model and part numbers, the better the results.</div>
+
+        {/* Pull the product from an eGP tender (published Technical Specifications) */}
+        <div style={{ border: `1px dashed ${COLORS.border}`, borderRadius: 10, padding: 12, marginBottom: 14 }}>
+          <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 4 }}>📥 From an eGP tender</div>
+          <div style={{ ...muted, marginBottom: 8 }}>Load the tender's Technical Specifications, then pick an item to fill the fields below. (eGP publishes the item names, specs and brand.)</div>
+          <div style={{ display: "flex", gap: 8, flexWrap: "wrap", alignItems: "center", marginBottom: 8 }}>
+            <input value={tenderId} onChange={e => setTenderId(e.target.value)} placeholder="Tender no. (e.g. 1361348)" style={{ ...field, width: 220 }} />
+            <button onClick={loadEgp} disabled={egpBusy} style={pill}>{egpBusy ? "⏳ Loading…" : "📥 Load from eGP"}</button>
+          </div>
+          <textarea rows={3} style={{ ...field, width: "100%" }} value={techText} onChange={e => setTechText(e.target.value)} placeholder="…or paste the Technical Specifications table here" />
+          <div style={{ display: "flex", gap: 8, alignItems: "center", marginTop: 8, flexWrap: "wrap" }}>
+            <button onClick={readEgpItems} style={pill}>📋 Read items</button>
+            {egpMsg && <span style={muted}>{egpMsg}</span>}
+          </div>
+          {egpItems.length > 0 && (
+            <div style={{ marginTop: 10, border: `1px solid ${COLORS.border}`, borderRadius: 8, overflow: "hidden", maxHeight: 220, overflowY: "auto" }}>
+              {egpItems.map((it, i) => (
+                <div key={i} style={{ display: "flex", gap: 10, alignItems: "center", padding: "8px 10px", borderTop: i ? `1px solid ${COLORS.border}` : "none", fontSize: 12.5 }}>
+                  <span style={{ color: COLORS.textMuted, width: 20, flexShrink: 0 }}>{it.no || "•"}</span>
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <div style={{ fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{it.name}</div>
+                    {it.brand && <div style={muted}>Brand: {it.brand}</div>}
+                  </div>
+                  <button onClick={() => useItem(it)} style={{ ...pill, borderColor: COLORS.primary, color: COLORS.primary, flexShrink: 0 }}>Use this</button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
         <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 12 }}>
           <Input label="Manufacturer / brand" value={product.maker} onChange={set("maker")} placeholder="e.g. BOGE" />
           <Input label="Model / type" value={product.model} onChange={set("model")} placeholder="e.g. SR 475, DR21-2" />
